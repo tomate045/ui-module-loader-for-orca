@@ -1,0 +1,340 @@
+// UI Module Loader — minimal, resilient renderer module host
+(() => {
+  if (window.UIModuleLoader?.__initialized) return
+
+  const LOADER_API = 1
+  const LAYER_ORDER = { runtime: 0, theme: 20, feature: 50, override: 80 }
+  const SCRIPT_SRC = document.currentScript?.src || ''
+  const BASE_URL = SCRIPT_SRC ? new URL('./', SCRIPT_SRC).href : ''
+
+  const definitions = new Map()
+  const active = new Map()
+  const errors = new Map()
+  const errorHistory = []
+  const recordError = (id, entry) => {
+    errors.set(id, entry)
+    errorHistory.push({ id, ...entry })
+    if (errorHistory.length > 50) errorHistory.shift()
+  }
+  const skippedMap = new Map()
+
+  let pendingRegistry = null
+  let syncing = false
+  let lastSafeMode = false
+
+  window.__uiModuleLoaderReceiveRegistry = (data) => {
+    pendingRegistry = data
+  }
+
+  function parseSemver(v) {
+    const m = String(v || '').trim().match(/^(\d+)\.(\d+)\.(\d+)/)
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null
+  }
+
+  function satisfiesSemver(actual, range) {
+    if (!range || range === '*') return true
+    const a = parseSemver(actual)
+    if (!a) return false
+    const t = String(range).trim()
+    if (t.startsWith('^')) {
+      const r = parseSemver(t.slice(1))
+      if (!r) return false
+      return r[0] > 0
+        ? a[0] === r[0] && (a[1] > r[1] || (a[1] === r[1] && a[2] >= r[2]))
+        : a[0] === 0 && a[1] === r[1] && a[2] >= r[2]
+    }
+    if (t.startsWith('>=')) {
+      const r = parseSemver(t.slice(2))
+      if (!r) return false
+      for (let i = 0; i < 3; i++) if (a[i] !== r[i]) return a[i] > r[i]
+      return true
+    }
+    const r = parseSemver(t)
+    return Boolean(r && a[0] === r[0] && a[1] === r[1] && a[2] === r[2])
+  }
+
+  function resolveOrder(modules) {
+    const byId = new Map(modules.map((m) => [m.id, m]))
+    const ordered = []
+    const skipped = []
+    const visiting = new Set()
+    const visited = new Set()
+
+    const sorted = [...byId.values()].sort((a, b) => {
+      const la = LAYER_ORDER[a.layer] ?? 50
+      const lb = LAYER_ORDER[b.layer] ?? 50
+      if (la !== lb) return la - lb
+      const pa = Number.isFinite(a.priority) ? a.priority : 50
+      const pb = Number.isFinite(b.priority) ? b.priority : 50
+      if (pa !== pb) return pa - pb
+      return a.id.localeCompare(b.id)
+    })
+
+    function visit(mod) {
+      if (visited.has(mod.id)) return true
+      if (visiting.has(mod.id)) {
+        skipped.push({ id: mod.id, reason: 'circular-dependency' })
+        return false
+      }
+      visiting.add(mod.id)
+      const reqs = mod.requires && typeof mod.requires === 'object' ? Object.entries(mod.requires) : []
+      for (const [depId, range] of reqs) {
+        const dep = byId.get(depId)
+        if (!dep) {
+          visiting.delete(mod.id)
+          skipped.push({ id: mod.id, reason: 'missing-dependency', dependency: depId, range })
+          return false
+        }
+        if (!satisfiesSemver(dep.version, range)) {
+          visiting.delete(mod.id)
+          skipped.push({ id: mod.id, reason: 'version-mismatch', dependency: depId, range, actual: dep.version })
+          return false
+        }
+        if (!visit(dep)) {
+          visiting.delete(mod.id)
+          skipped.push({ id: mod.id, reason: 'dependency-skipped', dependency: depId })
+          return false
+        }
+      }
+      visiting.delete(mod.id)
+      visited.add(mod.id)
+      ordered.push(mod)
+      return true
+    }
+
+    for (const mod of sorted) visit(mod)
+    return { ordered, skipped }
+  }
+
+  function loadScript(url) {
+    return new Promise((resolve) => {
+      const el = document.createElement('script')
+      el.src = url
+      const done = (ok) => {
+        clearTimeout(timer)
+        el.onload = el.onerror = null
+        el.remove()
+        resolve(ok)
+      }
+      const timer = setTimeout(() => done(false), 8000)
+      el.onload = () => done(true)
+      el.onerror = () => done(false)
+      document.head.appendChild(el)
+    })
+  }
+
+  function insertStyleInLayerOrder(link, layer) {
+    const rank = LAYER_ORDER[layer] ?? 50
+    const existing = [...document.head.querySelectorAll('link[data-uml-style]')]
+    const before = existing.find((el) => (LAYER_ORDER[el.dataset.umlLayer] ?? 50) > rank)
+    if (before) document.head.insertBefore(link, before)
+    else document.head.appendChild(link)
+  }
+
+  function loadStyle(url, modId, layer) {
+    return new Promise((resolve) => {
+      const link = document.createElement('link')
+      link.rel = 'stylesheet'
+      link.href = url
+      link.dataset.umlStyle = modId
+      link.dataset.umlLayer = layer || 'feature'
+      const done = (ok) => {
+        clearTimeout(timer)
+        link.onload = link.onerror = null
+        if (!ok) link.remove()
+        resolve(ok ? link : null)
+      }
+      const timer = setTimeout(() => done(false), 8000)
+      link.onload = () => done(true)
+      link.onerror = () => done(false)
+      insertStyleInLayerOrder(link, layer)
+    })
+  }
+
+  async function getEnabledPluginKeys() {
+    const listFn = window.api?.plugins?.list
+    if (typeof listFn !== 'function') return null
+    try {
+      const res = await listFn()
+      const items = Array.isArray(res) ? res : Array.isArray(res?.plugins) ? res.plugins : []
+      const keys = new Set()
+      for (const p of items) {
+        if (typeof p?.pluginKey === 'string' && p.enabled !== false) keys.add(p.pluginKey)
+      }
+      return keys.size > 0 ? keys : null
+    } catch {
+      return null
+    }
+  }
+
+  function unmountModule(id) {
+    const rec = active.get(id)
+    if (!rec) return
+    const def = definitions.get(id)
+    try { def?.unmount?.() } catch (err) { console.error(`[UIModuleLoader] unmount failed (${id}):`, err) }
+    for (const el of rec.styleEls || []) { try { el.remove() } catch {} }
+    active.delete(id)
+  }
+
+  function collectDependents(changedIds, ordered) {
+    const affected = new Set(changedIds)
+    let added = true
+    while (added) {
+      added = false
+      for (const mod of ordered) {
+        if (affected.has(mod.id)) continue
+        const reqs = mod.requires ? Object.keys(mod.requires) : []
+        if (reqs.some((dep) => affected.has(dep))) {
+          affected.add(mod.id)
+          added = true
+        }
+      }
+    }
+    return affected
+  }
+
+  async function mountModule(meta) {
+    const modBase = `${BASE_URL}modules/${encodeURIComponent(meta.dir)}/`
+    const revQ = meta.rev ? `?rev=${encodeURIComponent(meta.rev)}` : `?t=${Date.now()}`
+    const styleEls = []
+
+    for (const css of meta.styles || []) {
+      const el = await loadStyle(modBase + css + revQ, meta.id, meta.layer)
+      if (el) styleEls.push(el)
+    }
+    for (const js of meta.scripts || []) {
+      const ok = await loadScript(modBase + js + revQ)
+      if (!ok) {
+        for (const el of styleEls) el.remove()
+        recordError(meta.id, { phase: 'load-script', message: `Failed to load ${js}`, at: Date.now() })
+        return
+      }
+    }
+
+    const def = definitions.get(meta.id)
+    const deps = {}
+    for (const depId of Object.keys(meta.requires || {})) deps[depId] = active.get(depId)?.exports
+    const ctx = {
+      id: meta.id,
+      pluginKey: meta.pluginKey,
+      version: meta.version,
+      baseUrl: modBase,
+      deps,
+      core: deps['ui-runtime'] || active.get('ui-runtime')?.exports || null,
+      runtime: deps['ui-runtime'] || active.get('ui-runtime')?.exports || null,
+      loader: window.UIModuleLoader,
+    }
+
+    const t0 = performance.now()
+    let exportsVal = undefined
+    try {
+      if (def?.mount) exportsVal = await def.mount(ctx)
+      errors.delete(meta.id)
+    } catch (err) {
+      console.error(`[UIModuleLoader] mount failed (${meta.id}):`, err)
+      recordError(meta.id, { phase: 'mount', message: err?.message || String(err), at: Date.now() })
+      for (const el of styleEls) el.remove()
+      return
+    }
+    active.set(meta.id, {
+      meta,
+      exports: exportsVal,
+      mountedAt: Date.now(),
+      mountMs: Math.round((performance.now() - t0) * 10) / 10,
+      styleEls,
+    })
+  }
+
+  async function syncRegistry() {
+    if (syncing || !BASE_URL) return
+    syncing = true
+    try {
+      pendingRegistry = null
+      const ok = await loadScript(BASE_URL + 'registry.js?t=' + Date.now())
+      if (!ok || !pendingRegistry) return
+      const reg = pendingRegistry
+      lastSafeMode = Boolean(reg.safeMode)
+
+      if (reg.safeMode) {
+        for (const id of [...active.keys()].reverse()) unmountModule(id)
+        skippedMap.clear()
+        return
+      }
+
+      const disabled = new Set(Array.isArray(reg.disabledModules) ? reg.disabledModules : [])
+      const enabledKeys = await getEnabledPluginKeys()
+
+      const candidates = (reg.modules || []).filter((m) => {
+        if (disabled.has(m.id)) {
+          skippedMap.set(m.id, { id: m.id, reason: 'disabled-by-loader' })
+          return false
+        }
+        if (enabledKeys && !enabledKeys.has(m.pluginKey)) {
+          skippedMap.set(m.id, { id: m.id, reason: 'plugin-disabled' })
+          return false
+        }
+        return true
+      })
+
+      const { ordered, skipped } = resolveOrder(candidates)
+      skippedMap.clear()
+      for (const s of skipped) skippedMap.set(s.id, s)
+
+      const desiredIds = new Set(ordered.map((m) => m.id))
+      for (const id of [...active.keys()].reverse()) {
+        if (!desiredIds.has(id)) unmountModule(id)
+      }
+
+      const directlyChanged = []
+      for (const mod of ordered) {
+        const cur = active.get(mod.id)
+        if (!cur || cur.meta.rev !== mod.rev || cur.meta.version !== mod.version) directlyChanged.push(mod.id)
+      }
+      if (directlyChanged.length === 0) return
+
+      const toReload = collectDependents(directlyChanged, ordered)
+      for (const id of [...active.keys()].reverse()) {
+        if (toReload.has(id)) unmountModule(id)
+      }
+      for (const mod of ordered) {
+        if (toReload.has(mod.id) && !active.has(mod.id)) await mountModule(mod)
+      }
+    } finally {
+      syncing = false
+    }
+  }
+
+  window.UIModuleLoader = {
+    __initialized: true,
+    apiVersion: LOADER_API,
+    register(def) {
+      if (!def || typeof def.id !== 'string') throw new Error('UIModuleLoader.register requires { id }')
+      definitions.set(def.id, def)
+    },
+    getModule(id) { return active.get(id)?.exports ?? null },
+    sync: syncRegistry,
+    inspect() {
+      return {
+        apiVersion: LOADER_API,
+        safeMode: lastSafeMode,
+        active: [...active.entries()].map(([id, rec]) => ({
+          id, pluginKey: rec.meta.pluginKey, version: rec.meta.version, layer: rec.meta.layer, rev: rec.meta.rev, mountMs: rec.mountMs,
+        })),
+        skipped: [...skippedMap.values()],
+        errors: [...errors.entries()].map(([id, e]) => ({ id, ...e })),
+        errorHistory: [...errorHistory],
+        runtime: active.get('ui-runtime')?.exports?.debug?.inspect?.() || null,
+      }
+    },
+  }
+
+  const start = () => {
+    void syncRegistry()
+    setInterval(() => { if (document.visibilityState === 'visible') void syncRegistry() }, 30000)
+    window.addEventListener('focus', () => void syncRegistry())
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') void syncRegistry() })
+  }
+
+  if (document.body) start()
+  else document.addEventListener('DOMContentLoaded', start, { once: true })
+})()

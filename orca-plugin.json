@@ -1,0 +1,62 @@
+{
+  "manifestVersion": 2,
+  "id": "ui-module-loader",
+  "publisher": "tomathinn",
+  "author": {
+    "name": "tomathinn"
+  },
+  "name": "UI Module Loader",
+  "version": "0.1.0",
+  "description": "複数の UI モジュールを安全・競合なしで読み込む基盤ローダーです。",
+  "repository": "https://github.com/tomate045/ui-module-loader-for-orca",
+  "engines": {
+    "orca": ">=1.4.274"
+  },
+  "execution": "trusted-worker",
+  "main": "main.mjs",
+  "pluginApi": 1,
+  "contributes": {
+    "settings": [
+      {
+        "key": "safeMode",
+        "title": "セーフモード（全子UIモジュールを一時停止）",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "disabledModules",
+        "title": "無効化するモジュールID一覧（JSON配列）",
+        "type": "string",
+        "default": "[]",
+        "placeholder": "[\"gemini-web-mode\"]"
+      }
+    ],
+    "commands": [
+      {
+        "id": "rebuild-registry",
+        "title": "UI Module Loader: モジュール一覧を再構築"
+      },
+      {
+        "id": "toggle-safe-mode",
+        "title": "UI Module Loader: セーフモードを切り替え"
+      },
+      {
+        "id": "restore-orca",
+        "title": "UI Module Loader: 本体の変更を元に戻す"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    }
+  ]
+}
