@@ -27,30 +27,63 @@
   }
 
   function parseSemver(v) {
-    const m = String(v || '').trim().match(/^(\d+)\.(\d+)\.(\d+)/)
+    const m = String(v || '').trim().match(/^(\d+)\.(\d+)\.(\d+)$/)
     return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null
   }
 
+  function compareSemver(a, b) {
+    for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] - b[i]
+    return 0
+  }
+
+  function satisfiesComparator(a, token) {
+    if (!token || token === '*') return true
+    if (token.startsWith('^')) {
+      const r = parseSemver(token.slice(1))
+      if (!r) return false
+      if (r[0] > 0) return a[0] === r[0] && compareSemver(a, r) >= 0
+      if (r[1] > 0) return a[0] === 0 && a[1] === r[1] && a[2] >= r[2]
+      return a[0] === 0 && a[1] === 0 && a[2] === r[2]
+    }
+    if (token.startsWith('~')) {
+      const r = parseSemver(token.slice(1))
+      if (!r) return false
+      return a[0] === r[0] && a[1] === r[1] && a[2] >= r[2]
+    }
+    if (token.startsWith('>=')) {
+      const r = parseSemver(token.slice(2))
+      return Boolean(r && compareSemver(a, r) >= 0)
+    }
+    if (token.startsWith('<=')) {
+      const r = parseSemver(token.slice(2))
+      return Boolean(r && compareSemver(a, r) <= 0)
+    }
+    if (token.startsWith('>')) {
+      const r = parseSemver(token.slice(1))
+      return Boolean(r && compareSemver(a, r) > 0)
+    }
+    if (token.startsWith('<')) {
+      const r = parseSemver(token.slice(1))
+      return Boolean(r && compareSemver(a, r) < 0)
+    }
+    if (token.startsWith('=')) {
+      const r = parseSemver(token.slice(1))
+      return Boolean(r && compareSemver(a, r) === 0)
+    }
+    const r = parseSemver(token)
+    return Boolean(r && compareSemver(a, r) === 0)
+  }
+
   function satisfiesSemver(actual, range) {
-    if (!range || range === '*') return true
+    if (!range || String(range).trim() === '*') return true
     const a = parseSemver(actual)
     if (!a) return false
-    const t = String(range).trim()
-    if (t.startsWith('^')) {
-      const r = parseSemver(t.slice(1))
-      if (!r) return false
-      return r[0] > 0
-        ? a[0] === r[0] && (a[1] > r[1] || (a[1] === r[1] && a[2] >= r[2]))
-        : a[0] === 0 && a[1] === r[1] && a[2] >= r[2]
-    }
-    if (t.startsWith('>=')) {
-      const r = parseSemver(t.slice(2))
-      if (!r) return false
-      for (let i = 0; i < 3; i++) if (a[i] !== r[i]) return a[i] > r[i]
-      return true
-    }
-    const r = parseSemver(t)
-    return Boolean(r && a[0] === r[0] && a[1] === r[1] && a[2] === r[2])
+    const branches = String(range).trim().split(/\s*\|\|\s*/).filter(Boolean)
+    if (branches.length === 0) return true
+    return branches.some((branch) => {
+      const parts = branch.trim().split(/\s+/).filter(Boolean)
+      return parts.length > 0 && parts.every((token) => satisfiesComparator(a, token))
+    })
   }
 
   function resolveOrder(modules) {
@@ -156,12 +189,13 @@
     if (typeof listFn !== 'function') return null
     try {
       const res = await listFn()
-      const items = Array.isArray(res) ? res : Array.isArray(res?.plugins) ? res.plugins : []
+      const items = Array.isArray(res) ? res : Array.isArray(res?.plugins) ? res.plugins : null
+      if (!items) return null
       const keys = new Set()
       for (const p of items) {
         if (typeof p?.pluginKey === 'string' && p.enabled !== false) keys.add(p.pluginKey)
       }
-      return keys.size > 0 ? keys : null
+      return keys
     } catch {
       return null
     }
@@ -194,6 +228,14 @@
   }
 
   async function mountModule(meta) {
+    const reqIds = Object.keys(meta.requires || {})
+    const missingActiveDep = reqIds.find((depId) => !active.has(depId))
+    if (missingActiveDep) {
+      skippedMap.set(meta.id, { id: meta.id, reason: 'dependency-not-active', dependency: missingActiveDep })
+      recordError(meta.id, { phase: 'dependency', message: `Required dependency ${missingActiveDep} is not active`, at: Date.now() })
+      return
+    }
+
     const modBase = `${BASE_URL}modules/${encodeURIComponent(meta.dir)}/`
     const revQ = meta.rev ? `?rev=${encodeURIComponent(meta.rev)}` : `?t=${Date.now()}`
     const styleEls = []
@@ -202,7 +244,10 @@
       const el = await loadStyle(modBase + css + revQ, meta.id, meta.layer)
       if (el) styleEls.push(el)
     }
-    for (const js of meta.scripts || []) {
+
+    const scripts = meta.scripts || []
+    if (scripts.length > 0) definitions.delete(meta.id)
+    for (const js of scripts) {
       const ok = await loadScript(modBase + js + revQ)
       if (!ok) {
         for (const el of styleEls) el.remove()
@@ -212,8 +257,14 @@
     }
 
     const def = definitions.get(meta.id)
+    if (scripts.length > 0 && !def) {
+      for (const el of styleEls) el.remove()
+      recordError(meta.id, { phase: 'register', message: `Module ${meta.id} did not register`, at: Date.now() })
+      return
+    }
+
     const deps = {}
-    for (const depId of Object.keys(meta.requires || {})) deps[depId] = active.get(depId)?.exports
+    for (const depId of reqIds) deps[depId] = active.get(depId)?.exports
     const ctx = {
       id: meta.id,
       pluginKey: meta.pluginKey,
@@ -264,12 +315,13 @@
       const disabled = new Set(Array.isArray(reg.disabledModules) ? reg.disabledModules : [])
       const enabledKeys = await getEnabledPluginKeys()
 
+      skippedMap.clear()
       const candidates = (reg.modules || []).filter((m) => {
         if (disabled.has(m.id)) {
           skippedMap.set(m.id, { id: m.id, reason: 'disabled-by-loader' })
           return false
         }
-        if (enabledKeys && !enabledKeys.has(m.pluginKey)) {
+        if (enabledKeys !== null && !enabledKeys.has(m.pluginKey)) {
           skippedMap.set(m.id, { id: m.id, reason: 'plugin-disabled' })
           return false
         }
@@ -277,7 +329,6 @@
       })
 
       const { ordered, skipped } = resolveOrder(candidates)
-      skippedMap.clear()
       for (const s of skipped) skippedMap.set(s.id, s)
 
       const desiredIds = new Set(ordered.map((m) => m.id))

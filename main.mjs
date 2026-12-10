@@ -39,30 +39,63 @@ export function writeAtomic(filePath, data) {
 }
 
 export function parseSemver(v) {
-  const m = String(v || '').trim().match(/^(\d+)\.(\d+)\.(\d+)/)
+  const m = String(v || '').trim().match(/^(\d+)\.(\d+)\.(\d+)$/)
   return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null
 }
 
+function compareSemver(a, b) {
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] - b[i]
+  return 0
+}
+
+function satisfiesComparator(a, token) {
+  if (!token || token === '*') return true
+  if (token.startsWith('^')) {
+    const r = parseSemver(token.slice(1))
+    if (!r) return false
+    if (r[0] > 0) return a[0] === r[0] && compareSemver(a, r) >= 0
+    if (r[1] > 0) return a[0] === 0 && a[1] === r[1] && a[2] >= r[2]
+    return a[0] === 0 && a[1] === 0 && a[2] === r[2]
+  }
+  if (token.startsWith('~')) {
+    const r = parseSemver(token.slice(1))
+    if (!r) return false
+    return a[0] === r[0] && a[1] === r[1] && a[2] >= r[2]
+  }
+  if (token.startsWith('>=')) {
+    const r = parseSemver(token.slice(2))
+    return Boolean(r && compareSemver(a, r) >= 0)
+  }
+  if (token.startsWith('<=')) {
+    const r = parseSemver(token.slice(2))
+    return Boolean(r && compareSemver(a, r) <= 0)
+  }
+  if (token.startsWith('>')) {
+    const r = parseSemver(token.slice(1))
+    return Boolean(r && compareSemver(a, r) > 0)
+  }
+  if (token.startsWith('<')) {
+    const r = parseSemver(token.slice(1))
+    return Boolean(r && compareSemver(a, r) < 0)
+  }
+  if (token.startsWith('=')) {
+    const r = parseSemver(token.slice(1))
+    return Boolean(r && compareSemver(a, r) === 0)
+  }
+  const r = parseSemver(token)
+  return Boolean(r && compareSemver(a, r) === 0)
+}
+
 export function satisfiesSemver(actual, range) {
-  if (!range || range === '*') return true
+  if (!range || String(range).trim() === '*') return true
   const a = parseSemver(actual)
   if (!a) return false
-  const trimmed = String(range).trim()
-  if (trimmed.startsWith('^')) {
-    const r = parseSemver(trimmed.slice(1))
-    if (!r) return false
-    return r[0] > 0
-      ? a[0] === r[0] && (a[1] > r[1] || (a[1] === r[1] && a[2] >= r[2]))
-      : a[0] === 0 && a[1] === r[1] && a[2] >= r[2]
-  }
-  if (trimmed.startsWith('>=')) {
-    const r = parseSemver(trimmed.slice(2))
-    if (!r) return false
-    for (let i = 0; i < 3; i++) if (a[i] !== r[i]) return a[i] > r[i]
-    return true
-  }
-  const r = parseSemver(trimmed)
-  return Boolean(r && a[0] === r[0] && a[1] === r[1] && a[2] === r[2])
+  const branches = String(range).trim().split(/\s*\|\|\s*/).filter(Boolean)
+  if (branches.length === 0) return true
+  return branches.some((branch) => {
+    const parts = branch.trim().split(/\s+/).filter(Boolean)
+    return parts.length > 0 && parts.every((token) => satisfiesComparator(a, token))
+  })
 }
 
 export function resolveLoadOrder(modules) {
@@ -196,14 +229,22 @@ export function ensurePatched(idxFile) {
 export function restoreOrca(orcaDir) {
   const idxFile = indexPath(orcaDir)
   const bakFile = idxFile + '.uml-orig'
-  const legacyOulBak = idxFile + '.oul-orig'
-  if (fs.existsSync(idxFile) && fs.existsSync(bakFile)) {
+  if (fs.existsSync(idxFile)) {
     const cur = fs.readFileSync(idxFile)
-    if (isPatched(cur)) {
-      const orig = fs.readFileSync(bakFile)
-      if (!isPatched(orig)) writeAtomic(idxFile, orig)
+    const patched = isPatched(cur)
+    if (fs.existsSync(bakFile)) {
+      if (patched) {
+        const orig = fs.readFileSync(bakFile)
+        const expected = !isPatched(orig) ? renderPatchedIndex(orig) : null
+        if (!expected || !expected.equals(cur)) {
+          return 'backup-mismatch'
+        }
+        writeAtomic(idxFile, orig)
+      }
+      try { fs.unlinkSync(bakFile) } catch {}
+    } else if (patched) {
+      return 'backup-missing'
     }
-    try { fs.unlinkSync(bakFile) } catch {}
   }
   const dir = sharedDir(orcaDir)
   if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true })
@@ -302,8 +343,14 @@ export default async function activate(orca) {
         : 'UI Module Loader: セーフモードを解除しました。')
     })
     orca.commands.register('restore-orca', async () => {
-      restoreOrca(orcaDir)
-      orca.window?.showInformationMessage?.('UI Module Loader の変更を元に戻しました。Orca を再起動してください。')
+      const status = restoreOrca(orcaDir)
+      if (status === 'backup-mismatch') {
+        orca.window?.showInformationMessage?.('UI Module Loader: index.html とバックアップが一致しないため復元を中止しました（双方のファイルを保持しています）。')
+      } else if (status === 'backup-missing') {
+        orca.window?.showInformationMessage?.('UI Module Loader: index.html のバックアップ (.uml-orig) が見つからないため復元を中止しました（ui-module-loader と index.html を保持しています）。')
+      } else {
+        orca.window?.showInformationMessage?.('UI Module Loader の変更を元に戻しました。Orca を再起動してください。')
+      }
     })
   }
 
