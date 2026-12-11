@@ -11,10 +11,38 @@
   const active = new Map()
   const errors = new Map()
   const errorHistory = []
+  const notifiedIssues = new Set()
+  const notifyLoaderIssue = (key, title, body) => {
+    if (!key || notifiedIssues.has(key) || typeof document === 'undefined' || !document.body) return
+    notifiedIssues.add(key)
+    const runtimeToast = active.get('ui-runtime')?.exports?.ui?.toast
+    if (typeof runtimeToast === 'function') {
+      try { runtimeToast({ key, title, body, variant: 'warning', duration: 8000 }); return } catch {}
+    }
+    if (typeof document.createElement !== 'function' || typeof document.body.appendChild !== 'function') return
+    const existing = document.querySelector?.(`[data-uml-toast="${key}"]`)
+    if (existing) return
+    const el = document.createElement('div')
+    el.dataset.umlToast = key
+    el.setAttribute('role', 'status')
+    el.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483646;max-width:360px;padding:10px 12px;border-radius:8px;background:#1e1e22;color:#f4f4f5;border:1px solid rgba(245,158,11,.55);box-shadow:0 8px 24px rgba(0,0,0,.35);font:12px/1.45 system-ui,sans-serif;'
+    const t = document.createElement('div')
+    t.style.cssText = 'font-weight:600;margin-bottom:4px;color:#fbbf24;'
+    t.textContent = title
+    const b = document.createElement('div')
+    b.style.cssText = 'opacity:.9;word-break:break-word;'
+    b.textContent = body
+    el.appendChild(t)
+    el.appendChild(b)
+    el.addEventListener('click', () => el.remove())
+    document.body.appendChild(el)
+    setTimeout(() => { try { el.remove() } catch {} }, 8000)
+  }
   const recordError = (id, entry) => {
     errors.set(id, entry)
     errorHistory.push({ id, ...entry })
     if (errorHistory.length > 50) errorHistory.shift()
+    notifyLoaderIssue(`uml-err:${id}:${entry.phase}`, `UI Module Loader: ${id} (${entry.phase})`, entry.message || 'Module failed')
   }
   const skippedMap = new Map()
 
@@ -329,7 +357,16 @@
       })
 
       const { ordered, skipped } = resolveOrder(candidates)
-      for (const s of skipped) skippedMap.set(s.id, s)
+      for (const s of skipped) {
+        skippedMap.set(s.id, s)
+        if (s.reason === 'missing-dependency' || s.reason === 'version-mismatch' || s.reason === 'circular-dependency') {
+          notifyLoaderIssue(
+            `uml-skip:${s.id}:${s.reason}`,
+            `UI Module Loader: ${s.id} skipped`,
+            `${s.reason}${s.dependency ? ` (${s.dependency}${s.range ? ' ' + s.range : ''}${s.actual ? ' vs ' + s.actual : ''})` : ''}`
+          )
+        }
+      }
 
       const desiredIds = new Set(ordered.map((m) => m.id))
       for (const id of [...active.keys()].reverse()) {
