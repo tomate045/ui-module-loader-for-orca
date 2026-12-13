@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ASSETS_SRC = path.join(__dirname, 'assets')
 export const LOADER_API = 1
-export const LOADER_VERSION = '0.1.1'
+export const LOADER_VERSION = '0.1.2'
 const SCRIPT_TAG = '<script data-uml="1" src="../../../../ui-module-loader/loader.js"></script>'
 const LEGACY_OUL_RE = /<script data-oul="(\d+)" src="\.\.\/\.\.\/\.\.\/\.\.\/orca-ui-loader\/loader\.js"><\/script>/
 const MARKER_RE = /<script data-uml="(\d+)" src="\.\.\/\.\.\/\.\.\/\.\.\/ui-module-loader\/loader\.js"><\/script>/

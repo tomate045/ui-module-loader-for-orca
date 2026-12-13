@@ -17,7 +17,7 @@
     notifiedIssues.add(key)
     const runtimeToast = active.get('ui-runtime')?.exports?.ui?.toast
     if (typeof runtimeToast === 'function') {
-      try { runtimeToast({ key, title, body, variant: 'warning', duration: 8000 }); return } catch {}
+      try { runtimeToast({ key, title, body, kind: 'warning', autoCloseMs: 8000 }); return } catch {}
     }
     if (typeof document.createElement !== 'function' || typeof document.body.appendChild !== 'function') return
     const existing = document.querySelector?.(`[data-uml-toast="${key}"]`)
