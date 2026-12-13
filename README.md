@@ -1,5 +1,7 @@
 # UI Module Loader for Orca
 
+![UI Module Loader](overview.png)
+
 Windows 版 Orca（1.4.274+）で複数の UI 拡張プラグインを競合なく安全に読み込むための基盤ローダーです。
 
 `index.html` への 1 行ローダー挿入と `ui-module-loader/registry.js` の管理を一元化し、各 UI プラグインが本体を直接書き換えることによる競合を防ぎます。

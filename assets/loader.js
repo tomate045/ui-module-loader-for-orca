@@ -221,7 +221,7 @@
       if (!items) return null
       const keys = new Set()
       for (const p of items) {
-        if (typeof p?.pluginKey === 'string' && p.enabled !== false) keys.add(p.pluginKey)
+        if (typeof p?.pluginKey === 'string' && p.enabled !== false && !['disabled', 'invalid', 'errored', 'pending'].includes(p.status)) keys.add(p.pluginKey)
       }
       return keys
     } catch {
@@ -229,13 +229,20 @@
     }
   }
 
-  function unmountModule(id) {
+  const sameModule = (a, b) => a && ['id', 'pluginKey', 'dir', 'version', 'rev', 'layer', 'priority', 'loaderApi', 'requires', 'scripts', 'styles']
+    .every(key => JSON.stringify(a[key]) === JSON.stringify(b[key]))
+
+  async function dispose(id, def, styles) {
+    try { await def?.unmount?.() } catch (err) { console.error('[UIModuleLoader] cleanup failed', id, err) }
+    for (const el of styles) { try { el.remove() } catch {} }
+    definitions.delete(id)
+  }
+
+  async function unmountModule(id) {
     const rec = active.get(id)
     if (!rec) return
-    const def = definitions.get(id)
-    try { def?.unmount?.() } catch (err) { console.error(`[UIModuleLoader] unmount failed (${id}):`, err) }
-    for (const el of rec.styleEls || []) { try { el.remove() } catch {} }
     active.delete(id)
+    await dispose(id, rec.def, rec.styleEls)
   }
 
   function collectDependents(changedIds, ordered) {
@@ -270,7 +277,12 @@
 
     for (const css of meta.styles || []) {
       const el = await loadStyle(modBase + css + revQ, meta.id, meta.layer)
-      if (el) styleEls.push(el)
+      if (!el) {
+        await dispose(meta.id, null, styleEls)
+        recordError(meta.id, { phase: 'load-style', message: 'Failed to load ' + css, at: Date.now() })
+        return
+      }
+      styleEls.push(el)
     }
 
     const scripts = meta.scripts || []
@@ -278,7 +290,7 @@
     for (const js of scripts) {
       const ok = await loadScript(modBase + js + revQ)
       if (!ok) {
-        for (const el of styleEls) el.remove()
+        await dispose(meta.id, definitions.get(meta.id), styleEls)
         recordError(meta.id, { phase: 'load-script', message: `Failed to load ${js}`, at: Date.now() })
         return
       }
@@ -286,7 +298,7 @@
 
     const def = definitions.get(meta.id)
     if (scripts.length > 0 && !def) {
-      for (const el of styleEls) el.remove()
+      await dispose(meta.id, definitions.get(meta.id), styleEls)
       recordError(meta.id, { phase: 'register', message: `Module ${meta.id} did not register`, at: Date.now() })
       return
     }
@@ -312,11 +324,11 @@
     } catch (err) {
       console.error(`[UIModuleLoader] mount failed (${meta.id}):`, err)
       recordError(meta.id, { phase: 'mount', message: err?.message || String(err), at: Date.now() })
-      for (const el of styleEls) el.remove()
+      await dispose(meta.id, definitions.get(meta.id), styleEls)
       return
     }
     active.set(meta.id, {
-      meta,
+      meta, def,
       exports: exportsVal,
       mountedAt: Date.now(),
       mountMs: Math.round((performance.now() - t0) * 10) / 10,
@@ -335,7 +347,7 @@
       lastSafeMode = Boolean(reg.safeMode)
 
       if (reg.safeMode) {
-        for (const id of [...active.keys()].reverse()) unmountModule(id)
+        for (const id of [...active.keys()].reverse()) await unmountModule(id)
         skippedMap.clear()
         return
       }
@@ -349,7 +361,11 @@
           skippedMap.set(m.id, { id: m.id, reason: 'disabled-by-loader' })
           return false
         }
-        if (enabledKeys !== null && !enabledKeys.has(m.pluginKey)) {
+        if (!enabledKeys && !sameModule(active.get(m.id)?.meta, m)) {
+          skippedMap.set(m.id, { id: m.id, reason: 'plugin-state-unavailable' })
+          return false
+        }
+        if (enabledKeys && !enabledKeys.has(m.pluginKey)) {
           skippedMap.set(m.id, { id: m.id, reason: 'plugin-disabled' })
           return false
         }
@@ -370,19 +386,19 @@
 
       const desiredIds = new Set(ordered.map((m) => m.id))
       for (const id of [...active.keys()].reverse()) {
-        if (!desiredIds.has(id)) unmountModule(id)
+        if (!desiredIds.has(id)) await unmountModule(id)
       }
 
       const directlyChanged = []
       for (const mod of ordered) {
         const cur = active.get(mod.id)
-        if (!cur || cur.meta.rev !== mod.rev || cur.meta.version !== mod.version) directlyChanged.push(mod.id)
+        if (!sameModule(cur?.meta, mod)) directlyChanged.push(mod.id)
       }
       if (directlyChanged.length === 0) return
 
       const toReload = collectDependents(directlyChanged, ordered)
       for (const id of [...active.keys()].reverse()) {
-        if (toReload.has(id)) unmountModule(id)
+        if (toReload.has(id)) await unmountModule(id)
       }
       for (const mod of ordered) {
         if (toReload.has(mod.id) && !active.has(mod.id)) await mountModule(mod)

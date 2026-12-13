@@ -35,7 +35,7 @@ function createLoaderSandbox({ pluginsList, onScript }) {
             else el.onerror?.()
           })
         } else if (el.tagName === 'LINK') {
-          queueMicrotask(() => el.onload?.())
+          queueMicrotask(() => el.href?.includes('broken.css') ? el.onerror?.() : el.onload?.())
         }
         return el
       },
@@ -43,7 +43,7 @@ function createLoaderSandbox({ pluginsList, onScript }) {
         const i = headChildren.indexOf(ref)
         if (i >= 0) headChildren.splice(i, 0, el)
         else headChildren.push(el)
-        if (el.tagName === 'LINK') queueMicrotask(() => el.onload?.())
+        if (el.tagName === 'LINK') queueMicrotask(() => el.href?.includes('broken.css') ? el.onerror?.() : el.onload?.())
         return el
       },
       querySelectorAll: () => headChildren.filter((el) => el.dataset?.umlStyle),
@@ -202,10 +202,10 @@ test('restoreOrca returns backup-missing and preserves index.html and ui-module-
 test('rebuildRegistry scans modules/*/module.json and emits registry.js', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oul-reg-'))
   try {
-    const modDir = path.join(tmp, 'ui-module-loader', 'modules', 'tomathinn.ui-runtime')
+    const modDir = path.join(tmp, 'ui-module-loader', 'modules', 'tomate045.ui-runtime')
     fs.mkdirSync(modDir, { recursive: true })
     fs.writeFileSync(path.join(modDir, 'module.json'), JSON.stringify({
-      id: 'ui-runtime', pluginKey: 'tomathinn.ui-runtime', version: '1.0.0',
+      id: 'ui-runtime', pluginKey: 'tomate045.ui-runtime', version: '1.0.0',
       layer: 'runtime', priority: 0, scripts: ['core.js'], styles: ['core.css'], rev: '1234567890abcdef',
     }))
     const reg = rebuildRegistry(tmp, { safeMode: false, disabledModules: [] })
@@ -332,6 +332,36 @@ test('loader.js distinguishes empty enabled-plugins list ([]) from fetch failure
 
   mode = 'throw'
   await loader.sync()
-  assert.equal(loader.inspect().active.length, 1)
-  assert.equal(loader.inspect().active[0].id, 'demo')
+  assert.equal(loader.inspect().active.length, 0)
+  assert.equal(loader.inspect().skipped[0].reason, 'plugin-state-unavailable')
+})
+
+test('reloads changed origin and rolls back partial styling and mount failures', async () => {
+  const mod = { id: 'demo', pluginKey: 'a.demo', dir: 'a.demo', version: '1.0.0', layer: 'feature', priority: 10, requires: {}, scripts: ['demo.js'], styles: ['demo.css'], rev: 'same' }
+  let mounts = 0, cleaned = 0
+  const { loader, sandbox } = createLoaderSandbox({
+    pluginsList: async () => [{ pluginKey: mod.pluginKey, enabled: true }],
+    onScript(src, sb) {
+      if (src.includes('registry.js')) sb.window.__uiModuleLoaderReceiveRegistry({ modules: [{ ...mod }] })
+      else sb.window.UIModuleLoader.register({ id: mod.id, mount() {
+        mounts++
+        if (mounts === 3) throw new Error('test')
+      }, unmount() { cleaned++ } })
+      return true
+    }
+  })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  mod.pluginKey = mod.dir = 'b.demo'
+  await loader.sync()
+  assert.equal(loader.inspect().active[0].pluginKey, 'b.demo')
+  assert.equal(cleaned, 1)
+  mod.styles = ['demo.css', 'broken.css']
+  await loader.sync()
+  assert.equal(loader.inspect().active.length, 0)
+  assert.equal(sandbox.document.head.querySelectorAll().length, 0)
+  mod.styles = ['demo.css']
+  await loader.sync()
+  assert.equal(cleaned, 3)
+  assert.equal(loader.inspect().active.length, 0)
+  assert.equal(sandbox.document.head.querySelectorAll().length, 0)
 })

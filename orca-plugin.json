@@ -1,12 +1,12 @@
 {
   "manifestVersion": 2,
   "id": "ui-module-loader",
-  "publisher": "tomathinn",
+  "publisher": "tomate045",
   "author": {
-    "name": "tomathinn"
+    "name": "tomate045"
   },
   "name": "UI Module Loader",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "複数の UI モジュールを安全・競合なしで読み込む基盤ローダーです。",
   "repository": "https://github.com/tomate045/ui-module-loader-for-orca",
   "engines": {
