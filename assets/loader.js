@@ -20,7 +20,10 @@
       try { runtimeToast({ key, title, body, kind: 'warning', autoCloseMs: 8000 }); return } catch {}
     }
     if (typeof document.createElement !== 'function' || typeof document.body.appendChild !== 'function') return
-    const existing = document.querySelector?.(`[data-uml-toast="${key}"]`)
+    const escapedKey = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? CSS.escape(key)
+      : String(key).replace(/["\\]/g, (ch) => '\\' + ch)
+    const existing = document.querySelector?.(`[data-uml-toast="${escapedKey}"]`)
     if (existing) return
     const el = document.createElement('div')
     el.dataset.umlToast = key
@@ -48,6 +51,7 @@
 
   let pendingRegistry = null
   let syncing = false
+  let syncQueued = false
   let lastSafeMode = false
 
   window.__uiModuleLoaderReceiveRegistry = (data) => {
@@ -120,6 +124,7 @@
     const skipped = []
     const visiting = new Set()
     const visited = new Set()
+    const failed = new Set()
 
     const sorted = [...byId.values()].sort((a, b) => {
       const la = LAYER_ORDER[a.layer] ?? 50
@@ -131,10 +136,17 @@
       return a.id.localeCompare(b.id)
     })
 
+    function markSkipped(entry) {
+      if (failed.has(entry.id)) return
+      failed.add(entry.id)
+      skipped.push(entry)
+    }
+
     function visit(mod) {
       if (visited.has(mod.id)) return true
+      if (failed.has(mod.id)) return false
       if (visiting.has(mod.id)) {
-        skipped.push({ id: mod.id, reason: 'circular-dependency' })
+        markSkipped({ id: mod.id, reason: 'circular-dependency' })
         return false
       }
       visiting.add(mod.id)
@@ -143,17 +155,17 @@
         const dep = byId.get(depId)
         if (!dep) {
           visiting.delete(mod.id)
-          skipped.push({ id: mod.id, reason: 'missing-dependency', dependency: depId, range })
+          markSkipped({ id: mod.id, reason: 'missing-dependency', dependency: depId, range })
           return false
         }
         if (!satisfiesSemver(dep.version, range)) {
           visiting.delete(mod.id)
-          skipped.push({ id: mod.id, reason: 'version-mismatch', dependency: depId, range, actual: dep.version })
+          markSkipped({ id: mod.id, reason: 'version-mismatch', dependency: depId, range, actual: dep.version })
           return false
         }
         if (!visit(dep)) {
           visiting.delete(mod.id)
-          skipped.push({ id: mod.id, reason: 'dependency-skipped', dependency: depId })
+          markSkipped({ id: mod.id, reason: 'dependency-skipped', dependency: depId })
           return false
         }
       }
@@ -336,73 +348,84 @@
     })
   }
 
+  async function runSyncOnce() {
+    pendingRegistry = null
+    const ok = await loadScript(BASE_URL + 'registry.js?t=' + Date.now())
+    if (!ok || !pendingRegistry) return
+    const reg = pendingRegistry
+    lastSafeMode = Boolean(reg.safeMode)
+
+    if (reg.safeMode) {
+      for (const id of [...active.keys()].reverse()) await unmountModule(id)
+      skippedMap.clear()
+      return
+    }
+
+    const disabled = new Set(Array.isArray(reg.disabledModules) ? reg.disabledModules : [])
+    const enabledKeys = await getEnabledPluginKeys()
+
+    skippedMap.clear()
+    const candidates = (reg.modules || []).filter((m) => {
+      if (disabled.has(m.id)) {
+        skippedMap.set(m.id, { id: m.id, reason: 'disabled-by-loader' })
+        return false
+      }
+      if (!enabledKeys && !sameModule(active.get(m.id)?.meta, m)) {
+        skippedMap.set(m.id, { id: m.id, reason: 'plugin-state-unavailable' })
+        return false
+      }
+      if (enabledKeys && !enabledKeys.has(m.pluginKey)) {
+        skippedMap.set(m.id, { id: m.id, reason: 'plugin-disabled' })
+        return false
+      }
+      return true
+    })
+
+    const { ordered, skipped } = resolveOrder(candidates)
+    for (const s of skipped) {
+      skippedMap.set(s.id, s)
+      if (s.reason === 'missing-dependency' || s.reason === 'version-mismatch' || s.reason === 'circular-dependency') {
+        notifyLoaderIssue(
+          `uml-skip:${s.id}:${s.reason}`,
+          `UI Module Loader: ${s.id} skipped`,
+          `${s.reason}${s.dependency ? ` (${s.dependency}${s.range ? ' ' + s.range : ''}${s.actual ? ' vs ' + s.actual : ''})` : ''}`
+        )
+      }
+    }
+
+    const desiredIds = new Set(ordered.map((m) => m.id))
+    for (const id of [...active.keys()].reverse()) {
+      if (!desiredIds.has(id)) await unmountModule(id)
+    }
+
+    const directlyChanged = []
+    for (const mod of ordered) {
+      const cur = active.get(mod.id)
+      if (!sameModule(cur?.meta, mod)) directlyChanged.push(mod.id)
+    }
+    if (directlyChanged.length === 0) return
+
+    const toReload = collectDependents(directlyChanged, ordered)
+    for (const id of [...active.keys()].reverse()) {
+      if (toReload.has(id)) await unmountModule(id)
+    }
+    for (const mod of ordered) {
+      if (toReload.has(mod.id) && !active.has(mod.id)) await mountModule(mod)
+    }
+  }
+
   async function syncRegistry() {
-    if (syncing || !BASE_URL) return
+    if (!BASE_URL) return
+    if (syncing) {
+      syncQueued = true
+      return
+    }
     syncing = true
     try {
-      pendingRegistry = null
-      const ok = await loadScript(BASE_URL + 'registry.js?t=' + Date.now())
-      if (!ok || !pendingRegistry) return
-      const reg = pendingRegistry
-      lastSafeMode = Boolean(reg.safeMode)
-
-      if (reg.safeMode) {
-        for (const id of [...active.keys()].reverse()) await unmountModule(id)
-        skippedMap.clear()
-        return
-      }
-
-      const disabled = new Set(Array.isArray(reg.disabledModules) ? reg.disabledModules : [])
-      const enabledKeys = await getEnabledPluginKeys()
-
-      skippedMap.clear()
-      const candidates = (reg.modules || []).filter((m) => {
-        if (disabled.has(m.id)) {
-          skippedMap.set(m.id, { id: m.id, reason: 'disabled-by-loader' })
-          return false
-        }
-        if (!enabledKeys && !sameModule(active.get(m.id)?.meta, m)) {
-          skippedMap.set(m.id, { id: m.id, reason: 'plugin-state-unavailable' })
-          return false
-        }
-        if (enabledKeys && !enabledKeys.has(m.pluginKey)) {
-          skippedMap.set(m.id, { id: m.id, reason: 'plugin-disabled' })
-          return false
-        }
-        return true
-      })
-
-      const { ordered, skipped } = resolveOrder(candidates)
-      for (const s of skipped) {
-        skippedMap.set(s.id, s)
-        if (s.reason === 'missing-dependency' || s.reason === 'version-mismatch' || s.reason === 'circular-dependency') {
-          notifyLoaderIssue(
-            `uml-skip:${s.id}:${s.reason}`,
-            `UI Module Loader: ${s.id} skipped`,
-            `${s.reason}${s.dependency ? ` (${s.dependency}${s.range ? ' ' + s.range : ''}${s.actual ? ' vs ' + s.actual : ''})` : ''}`
-          )
-        }
-      }
-
-      const desiredIds = new Set(ordered.map((m) => m.id))
-      for (const id of [...active.keys()].reverse()) {
-        if (!desiredIds.has(id)) await unmountModule(id)
-      }
-
-      const directlyChanged = []
-      for (const mod of ordered) {
-        const cur = active.get(mod.id)
-        if (!sameModule(cur?.meta, mod)) directlyChanged.push(mod.id)
-      }
-      if (directlyChanged.length === 0) return
-
-      const toReload = collectDependents(directlyChanged, ordered)
-      for (const id of [...active.keys()].reverse()) {
-        if (toReload.has(id)) await unmountModule(id)
-      }
-      for (const mod of ordered) {
-        if (toReload.has(mod.id) && !active.has(mod.id)) await mountModule(mod)
-      }
+      do {
+        syncQueued = false
+        await runSyncOnce()
+      } while (syncQueued)
     } finally {
       syncing = false
     }
@@ -416,6 +439,9 @@
       definitions.set(def.id, def)
     },
     getModule(id) { return active.get(id)?.exports ?? null },
+    parseSemver,
+    satisfiesSemver,
+    resolveOrder,
     sync: syncRegistry,
     inspect() {
       return {

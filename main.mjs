@@ -8,7 +8,6 @@ const ASSETS_SRC = path.join(__dirname, 'assets')
 export const LOADER_API = 1
 export const LOADER_VERSION = '0.1.2'
 const SCRIPT_TAG = '<script data-uml="1" src="../../../../ui-module-loader/loader.js"></script>'
-const LEGACY_OUL_RE = /<script data-oul="(\d+)" src="\.\.\/\.\.\/\.\.\/\.\.\/orca-ui-loader\/loader\.js"><\/script>/
 const MARKER_RE = /<script data-uml="(\d+)" src="\.\.\/\.\.\/\.\.\/\.\.\/ui-module-loader\/loader\.js"><\/script>/
 const LAYER_ORDER = { runtime: 0, theme: 20, feature: 50, override: 80 }
 
@@ -34,124 +33,13 @@ export function sharedDir(orcaDir) {
 export function writeAtomic(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
   const tmp = filePath + '.uml-tmp-' + process.pid + '-' + Math.random().toString(16).slice(2, 6)
-  fs.writeFileSync(tmp, data)
-  fs.renameSync(tmp, filePath)
-}
-
-export function parseSemver(v) {
-  const m = String(v || '').trim().match(/^(\d+)\.(\d+)\.(\d+)$/)
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null
-}
-
-function compareSemver(a, b) {
-  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] - b[i]
-  return 0
-}
-
-function satisfiesComparator(a, token) {
-  if (!token || token === '*') return true
-  if (token.startsWith('^')) {
-    const r = parseSemver(token.slice(1))
-    if (!r) return false
-    if (r[0] > 0) return a[0] === r[0] && compareSemver(a, r) >= 0
-    if (r[1] > 0) return a[0] === 0 && a[1] === r[1] && a[2] >= r[2]
-    return a[0] === 0 && a[1] === 0 && a[2] === r[2]
+  try {
+    fs.writeFileSync(tmp, data)
+    fs.renameSync(tmp, filePath)
+  } catch (err) {
+    try { fs.unlinkSync(tmp) } catch {}
+    throw err
   }
-  if (token.startsWith('~')) {
-    const r = parseSemver(token.slice(1))
-    if (!r) return false
-    return a[0] === r[0] && a[1] === r[1] && a[2] >= r[2]
-  }
-  if (token.startsWith('>=')) {
-    const r = parseSemver(token.slice(2))
-    return Boolean(r && compareSemver(a, r) >= 0)
-  }
-  if (token.startsWith('<=')) {
-    const r = parseSemver(token.slice(2))
-    return Boolean(r && compareSemver(a, r) <= 0)
-  }
-  if (token.startsWith('>')) {
-    const r = parseSemver(token.slice(1))
-    return Boolean(r && compareSemver(a, r) > 0)
-  }
-  if (token.startsWith('<')) {
-    const r = parseSemver(token.slice(1))
-    return Boolean(r && compareSemver(a, r) < 0)
-  }
-  if (token.startsWith('=')) {
-    const r = parseSemver(token.slice(1))
-    return Boolean(r && compareSemver(a, r) === 0)
-  }
-  const r = parseSemver(token)
-  return Boolean(r && compareSemver(a, r) === 0)
-}
-
-export function satisfiesSemver(actual, range) {
-  if (!range || String(range).trim() === '*') return true
-  const a = parseSemver(actual)
-  if (!a) return false
-  const branches = String(range).trim().split(/\s*\|\|\s*/).filter(Boolean)
-  if (branches.length === 0) return true
-  return branches.some((branch) => {
-    const parts = branch.trim().split(/\s+/).filter(Boolean)
-    return parts.length > 0 && parts.every((token) => satisfiesComparator(a, token))
-  })
-}
-
-export function resolveLoadOrder(modules) {
-  const byId = new Map()
-  for (const mod of modules) {
-    if (mod && typeof mod.id === 'string') byId.set(mod.id, mod)
-  }
-  const ordered = []
-  const skipped = []
-  const visiting = new Set()
-  const visited = new Set()
-
-  const sorted = [...byId.values()].sort((a, b) => {
-    const la = LAYER_ORDER[a.layer] ?? 50
-    const lb = LAYER_ORDER[b.layer] ?? 50
-    if (la !== lb) return la - lb
-    const pa = Number.isFinite(a.priority) ? a.priority : 50
-    const pb = Number.isFinite(b.priority) ? b.priority : 50
-    if (pa !== pb) return pa - pb
-    return a.id.localeCompare(b.id)
-  })
-
-  function visit(mod) {
-    if (visited.has(mod.id)) return true
-    if (visiting.has(mod.id)) {
-      skipped.push({ id: mod.id, reason: 'circular-dependency' })
-      return false
-    }
-    visiting.add(mod.id)
-    const reqs = mod.requires && typeof mod.requires === 'object' ? Object.entries(mod.requires) : []
-    for (const [depId, range] of reqs) {
-      const dep = byId.get(depId)
-      if (!dep) {
-        visiting.delete(mod.id)
-        skipped.push({ id: mod.id, reason: 'missing-dependency', dependency: depId, range })
-        return false
-      }
-      if (!satisfiesSemver(dep.version, range)) {
-        visiting.delete(mod.id)
-        skipped.push({ id: mod.id, reason: 'version-mismatch', dependency: depId, range, actual: dep.version })
-        return false
-      }
-      if (!visit(dep)) {
-        visiting.delete(mod.id)
-        skipped.push({ id: mod.id, reason: 'dependency-skipped', dependency: depId })
-        return false
-      }
-    }
-    visiting.delete(mod.id)
-    visited.add(mod.id)
-    ordered.push(mod)
-    return true
-  }
-
-  for (const mod of sorted) visit(mod)
-  return { ordered, skipped }
 }
 
 export function stripHeadIndent(buf, need) {
@@ -188,7 +76,6 @@ export function isPatched(buf) {
 export function ensurePatched(idxFile) {
   if (!fs.existsSync(idxFile)) return 'index-not-found'
   const bakFile = idxFile + '.uml-orig'
-  const legacyOulBak = idxFile + '.oul-orig'
   const cueBakFile = idxFile + '.cue-orig'
   const cur = fs.readFileSync(idxFile)
 
@@ -198,21 +85,6 @@ export function ensurePatched(idxFile) {
     const expected = renderPatchedIndex(orig)
     if (expected && expected.equals(cur)) return 'already-patched'
     return 'backup-mismatch'
-  }
-
-  if (LEGACY_OUL_RE.test(cur.toString('latin1'))) {
-    if (fs.existsSync(legacyOulBak)) {
-      const orig = fs.readFileSync(legacyOulBak)
-      if (!LEGACY_OUL_RE.test(orig.toString('latin1')) && !isPatched(orig)) {
-        const next = renderPatchedIndex(orig)
-        if (!next) return 'no-space'
-        writeAtomic(bakFile, orig)
-        writeAtomic(idxFile, next)
-        try { fs.unlinkSync(legacyOulBak) } catch {}
-        return 'patched'
-      }
-    }
-    return 'legacy-loader-active'
   }
 
   if (/data-cue="/.test(cur.toString('latin1'))) {
@@ -321,64 +193,119 @@ async function readOptions(orca) {
   return { safeMode, disabledModules }
 }
 
+let activeCleanup = null
+
+export function deactivate() {
+  activeCleanup?.()
+}
+
 export default async function activate(orca) {
+  activeCleanup?.()
   const orcaDir = findOrcaDir()
   if (!orcaDir) return
 
+  let stopped = false
   let generation = 0
+  let watcher = null
+  let timer = null
+  const disposables = []
+  const track = (d) => { if (d) disposables.push(d) }
+
+  const stopWatcher = () => {
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+    if (watcher) {
+      try { watcher.close() } catch {}
+      watcher = null
+    }
+  }
+
+  const startWatcher = () => {
+    if (stopped || watcher) return
+    const modsDir = path.join(sharedDir(orcaDir), 'modules')
+    try {
+      watcher = fs.watch(modsDir, { recursive: true }, () => {
+        if (stopped) return
+        if (timer !== null) clearTimeout(timer)
+        timer = setTimeout(() => {
+          timer = null
+          if (!stopped) void rebuild().catch(err => console.error('[ui-module-loader] watch rebuild', err))
+        }, 250)
+      })
+    } catch {}
+  }
+
+  const cleanup = () => {
+    if (stopped) return
+    stopped = true
+    stopWatcher()
+    while (disposables.length) {
+      const d = disposables.pop()
+      try {
+        if (typeof d === 'function') d()
+        else d?.dispose?.()
+      } catch {}
+    }
+    if (activeCleanup === cleanup) activeCleanup = null
+  }
+  activeCleanup = cleanup
+
   const rebuild = async () => {
+    if (stopped) return { modules: scanModules(orcaDir) }
     const request = ++generation
     const options = await readOptions(orca)
+    if (stopped) return { modules: scanModules(orcaDir) }
     return request === generation ? rebuildRegistry(orcaDir, options) : { modules: scanModules(orcaDir) }
   }
-  orca.settings?.onDidChange?.(() => { void rebuild().catch(err => console.error('[ui-module-loader] settings', err)) })
+  track(orca.settings?.onDidChange?.(() => {
+    if (!stopped) void rebuild().catch(err => console.error('[ui-module-loader] settings', err))
+  }))
 
-  orca.events?.on?.('workspace.changed', () => {})
+  track(orca.events?.on?.('workspace.changed', () => {}))
 
   if (orca.commands?.register) {
-    orca.commands.register('rebuild-registry', async () => {
+    track(orca.commands.register('rebuild-registry', async () => {
       const reg = await rebuild()
-      orca.window?.showInformationMessage?.(`UI Module Loader: ${reg.modules.length} 件のモジュールを再構築しました。`)
-    })
-    orca.commands.register('toggle-safe-mode', async () => {
+      return `UI Module Loader: ${reg.modules.length} 件のモジュールを再構築しました。`
+    }))
+    track(orca.commands.register('toggle-safe-mode', async () => {
       const cur = (await orca.settings?.get?.('safeMode')) === true
       await orca.settings?.set?.('safeMode', !cur)
       await rebuild()
-      orca.window?.showInformationMessage?.(!cur
+      return !cur
         ? 'UI Module Loader: セーフモードを有効にしました（全子モジュール停止）。'
-        : 'UI Module Loader: セーフモードを解除しました。')
-    })
-    orca.commands.register('restore-orca', async () => {
+        : 'UI Module Loader: セーフモードを解除しました。'
+    }))
+    track(orca.commands.register('restore-orca', async () => {
+      stopWatcher()
       const status = restoreOrca(orcaDir)
       if (status === 'backup-mismatch') {
-        orca.window?.showInformationMessage?.('UI Module Loader: index.html とバックアップが一致しないため復元を中止しました（双方のファイルを保持しています）。')
+        startWatcher()
+        return 'UI Module Loader: index.html とバックアップが一致しないため復元を中止しました（双方のファイルを保持しています）。'
       } else if (status === 'backup-missing') {
-        orca.window?.showInformationMessage?.('UI Module Loader: index.html のバックアップ (.uml-orig) が見つからないため復元を中止しました（ui-module-loader と index.html を保持しています）。')
-      } else {
-        orca.window?.showInformationMessage?.('UI Module Loader の変更を元に戻しました。Orca を再起動してください。')
+        startWatcher()
+        return 'UI Module Loader: index.html のバックアップ (.uml-orig) が見つからないため復元を中止しました（ui-module-loader と index.html を保持しています）。'
       }
-    })
+      return 'UI Module Loader の変更を元に戻しました。Orca を再起動してください。'
+    }))
   }
 
   try {
     syncLoaderAssets(orcaDir)
     await rebuild()
+    if (stopped) return cleanup
     const status = ensurePatched(indexPath(orcaDir))
     if (status === 'patched') {
-      orca.window?.showInformationMessage?.('UI Module Loader を適用しました。反映するには Orca を再起動してください。')
+      orca.log?.('UI Module Loader を適用しました。反映するには Orca を再起動してください。')
     } else if (status === 'cue-active') {
-      orca.window?.showInformationMessage?.('Chat UI Enhance の旧 index.html パッチが残っています。CUE の復元コマンド後に Orca を再起動してください。')
+      orca.log?.('Chat UI Enhance の旧 index.html パッチが残っています。CUE の復元コマンド後に Orca を再起動してください。')
     }
 
-    const modsDir = path.join(sharedDir(orcaDir), 'modules')
-    let timer = null
-    try {
-      fs.watch(modsDir, { recursive: true }, () => {
-        clearTimeout(timer)
-        timer = setTimeout(() => { void rebuild() }, 250)
-      })
-    } catch {}
+    startWatcher()
   } catch (err) {
     console.error('[ui-module-loader] activate error:', err)
   }
+  return cleanup
 }

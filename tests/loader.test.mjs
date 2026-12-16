@@ -5,10 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
-import {
-  parseSemver,
-  satisfiesSemver,
-  resolveLoadOrder,
+import activate, {
+  deactivate,
   renderPatchedIndex,
   ensurePatched,
   restoreOrca,
@@ -82,6 +80,7 @@ function createLoaderSandbox({ pluginsList, onScript }) {
 }
 
 test('satisfiesSemver handles caret (including 0.0.x), compound ranges, gte, exact, and rejects non-strict SemVer', () => {
+  const { loader: { parseSemver, satisfiesSemver } } = createLoaderSandbox({})
   assert.equal(satisfiesSemver('1.0.0', '^1.0.0'), true)
   assert.equal(satisfiesSemver('1.4.2', '^1.0.0'), true)
   assert.equal(satisfiesSemver('2.0.0', '^1.0.0'), false)
@@ -103,15 +102,16 @@ test('satisfiesSemver handles caret (including 0.0.x), compound ranges, gte, exa
   assert.equal(satisfiesSemver('1.0.0', '>=1.0.0-rc.1'), false)
 })
 
-test('resolveLoadOrder orders dependencies & layers and skips unmet deps', () => {
+test('resolveOrder orders dependencies & layers and skips unmet deps', () => {
+  const { loader: { resolveOrder } } = createLoaderSandbox({})
   const mods = [
     { id: 'gemini-web-mode', version: '0.2.0', layer: 'feature', priority: 50, requires: { 'ui-runtime': '^1.0.0' } },
     { id: 'broken-mod', version: '0.1.0', layer: 'feature', priority: 10, requires: { 'ui-runtime': '^2.0.0' } },
     { id: 'ui-runtime', version: '1.0.0', layer: 'runtime', priority: 0, requires: {} },
     { id: 'missing-dep', version: '0.1.0', layer: 'theme', priority: 20, requires: { nonexistent: '^1.0.0' } },
   ]
-  const { ordered, skipped } = resolveLoadOrder(mods)
-  assert.deepEqual(ordered.map((m) => m.id), ['ui-runtime', 'gemini-web-mode'])
+  const { ordered, skipped } = resolveOrder(mods)
+  assert.deepEqual(Array.from(ordered, (m) => m.id), ['ui-runtime', 'gemini-web-mode'])
   assert.equal(skipped.length, 2)
   assert.equal(skipped.find((s) => s.id === 'broken-mod')?.reason, 'version-mismatch')
   assert.equal(skipped.find((s) => s.id === 'missing-dep')?.reason, 'missing-dependency')
@@ -365,3 +365,184 @@ test('reloads changed origin and rolls back partial styling and mount failures',
   assert.equal(loader.inspect().active.length, 0)
   assert.equal(sandbox.document.head.querySelectorAll().length, 0)
 })
+
+test('activate/deactivate closes fs.watch, clears pending timer, and disposes subscriptions without duplication', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oul-lifecycle-'))
+  const origOrcaDir = process.env.ORCA_APP_DIR
+  const origWatch = fs.watch
+  t.after(() => {
+    deactivate()
+    fs.watch = origWatch
+    if (origOrcaDir === undefined) delete process.env.ORCA_APP_DIR
+    else process.env.ORCA_APP_DIR = origOrcaDir
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  const rendererDir = path.join(tmp, 'resources', 'app.asar.unpacked', 'out', 'renderer')
+  fs.mkdirSync(rendererDir, { recursive: true })
+  const idx = path.join(rendererDir, 'index.html')
+  const sample = [
+    '<!doctype html>', '<html>', '  <head>',
+    ...Array.from({ length: 25 }, (_, i) => `    <link rel="modulepreload" href="./assets/c${i}.js">`),
+    '  </head>', '  <body><div id="root"></div></body>', '</html>',
+  ].join('\n')
+  fs.writeFileSync(idx, Buffer.from(sample, 'utf8'))
+  process.env.ORCA_APP_DIR = tmp
+
+  const watchers = []
+  fs.watch = (_dir, _opts, listener) => {
+    const entry = { closed: 0, listener, close() { this.closed++ } }
+    watchers.push(entry)
+    return entry
+  }
+
+  let settingsReadCount = 0
+  let unsubSettings = 0
+  let unsubEvents = 0
+  let unsubCommands = 0
+  const mockOrca = {
+    settings: {
+      async get() { settingsReadCount++; return undefined },
+      onDidChange() { return () => { unsubSettings++ } },
+    },
+    events: {
+      on() { return { dispose() { unsubEvents++ } } },
+    },
+    commands: {
+      register() { return { dispose() { unsubCommands++ } } },
+    },
+    window: { showInformationMessage() {} },
+  }
+
+  await activate(mockOrca)
+  assert.equal(watchers.length, 1)
+  const beforeWatchEvent = settingsReadCount
+  watchers[0].listener('change', 'mod/module.json')
+  deactivate()
+  deactivate()
+  assert.equal(watchers[0].closed, 1)
+  assert.equal(unsubSettings, 1)
+  assert.equal(unsubEvents, 1)
+  assert.equal(unsubCommands, 3)
+
+  await new Promise((r) => setTimeout(r, 320))
+  assert.equal(settingsReadCount, beforeWatchEvent, 'pending debounce timer must not fire after deactivate')
+
+  // Re-activating closes any prior watcher automatically
+  await activate(mockOrca)
+  assert.equal(watchers.length, 2)
+  await activate(mockOrca)
+  assert.equal(watchers.length, 3)
+  assert.equal(watchers[1].closed, 1)
+  deactivate()
+  assert.equal(watchers[2].closed, 1)
+})
+
+test('resolveOrder records circular dependency once without overwriting reason, and sync queues re-entrant calls', async () => {
+  const { loader: { resolveOrder } } = createLoaderSandbox({})
+  const { ordered, skipped } = resolveOrder([
+    { id: 'mod-a', version: '1.0.0', layer: 'feature', priority: 10, requires: { 'mod-b': '^1.0.0' } },
+    { id: 'mod-b', version: '1.0.0', layer: 'feature', priority: 20, requires: { 'mod-a': '^1.0.0' } },
+  ])
+  assert.equal(ordered.length, 0)
+  assert.equal(skipped.length, 2)
+  assert.equal(skipped.find((s) => s.id === 'mod-a')?.reason, 'circular-dependency')
+  assert.equal(skipped.find((s) => s.id === 'mod-b')?.reason, 'dependency-skipped')
+
+  let listCalls = 0
+  let releaseFirstList = null
+  const { loader } = createLoaderSandbox({
+    pluginsList: () => {
+      listCalls++
+      if (listCalls === 1) {
+        return new Promise((resolve) => { releaseFirstList = () => resolve([]) })
+      }
+      return Promise.resolve([])
+    },
+    onScript: (src, sb) => {
+      if (src.includes('registry.js')) {
+        sb.window.__uiModuleLoaderReceiveRegistry({
+          loaderApi: 1, safeMode: false, disabledModules: [], modules: [],
+        })
+      }
+      return true
+    },
+  })
+  // Wait for initial start() sync to enter pluginsList
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(listCalls, 1)
+  // Trigger a re-entrant sync while the first is in flight
+  const second = loader.sync()
+  releaseFirstList()
+  await second
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(listCalls, 2)
+})
+
+test('commands return user-facing strings and restore-orca closes watcher before removing sharedDir', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oul-cmd-'))
+  const origOrcaDir = process.env.ORCA_APP_DIR
+  const origWatch = fs.watch
+  t.after(() => {
+    deactivate()
+    fs.watch = origWatch
+    if (origOrcaDir === undefined) delete process.env.ORCA_APP_DIR
+    else process.env.ORCA_APP_DIR = origOrcaDir
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  const rendererDir = path.join(tmp, 'resources', 'app.asar.unpacked', 'out', 'renderer')
+  fs.mkdirSync(rendererDir, { recursive: true })
+  const idx = path.join(rendererDir, 'index.html')
+  const sample = [
+    '<!doctype html>', '<html>', '  <head>',
+    ...Array.from({ length: 25 }, (_, i) => `    <link rel="modulepreload" href="./assets/c${i}.js">`),
+    '  </head>', '  <body><div id="root"></div></body>', '</html>',
+  ].join('\n')
+  fs.writeFileSync(idx, Buffer.from(sample, 'utf8'))
+  process.env.ORCA_APP_DIR = tmp
+
+  const watchers = []
+  fs.watch = (_dir, _opts, listener) => {
+    const entry = { closed: 0, listener, close() { this.closed++ } }
+    watchers.push(entry)
+    return entry
+  }
+
+  let safeModeVal = false
+  const handlers = new Map()
+  const mockOrca = {
+    log() {},
+    settings: {
+      async get(key) { return key === 'safeMode' ? safeModeVal : undefined },
+      async set(key, val) { if (key === 'safeMode') safeModeVal = val },
+      onDidChange() { return () => {} },
+    },
+    events: { on() { return { dispose() {} } } },
+    commands: {
+      register(id, fn) { handlers.set(id, fn); return { dispose() {} } },
+    },
+  }
+
+  await activate(mockOrca)
+  const rebuildMsg = await handlers.get('rebuild-registry')()
+  assert.equal(typeof rebuildMsg, 'string')
+  assert.match(rebuildMsg, /再構築/)
+
+  const toggleMsg = await handlers.get('toggle-safe-mode')()
+  assert.equal(typeof toggleMsg, 'string')
+  assert.match(toggleMsg, /セーフモードを有効/)
+
+  // Queue a watcher debounce timer right before restore-orca
+  watchers[0].listener('change', 'mod/module.json')
+  const restoreMsg = await handlers.get('restore-orca')()
+  assert.equal(typeof restoreMsg, 'string')
+  assert.match(restoreMsg, /元に戻しました/)
+  assert.equal(watchers[0].closed, 1)
+  assert.equal(fs.existsSync(sharedDir(tmp)), false)
+
+  await new Promise((r) => setTimeout(r, 320))
+  assert.equal(fs.existsSync(sharedDir(tmp)), false, 'watcher must not recreate ui-module-loader after restore-orca')
+})
+
+
