@@ -76,7 +76,6 @@ export function isPatched(buf) {
 export function ensurePatched(idxFile) {
   if (!fs.existsSync(idxFile)) return 'index-not-found'
   const bakFile = idxFile + '.uml-orig'
-  const cueBakFile = idxFile + '.cue-orig'
   const cur = fs.readFileSync(idxFile)
 
   if (isPatched(cur)) {
@@ -85,10 +84,6 @@ export function ensurePatched(idxFile) {
     const expected = renderPatchedIndex(orig)
     if (expected && expected.equals(cur)) return 'already-patched'
     return 'backup-mismatch'
-  }
-
-  if (/data-cue="/.test(cur.toString('latin1'))) {
-    return fs.existsSync(cueBakFile) ? 'cue-active' : 'other-patch-active'
   }
 
   const next = renderPatchedIndex(cur)
@@ -148,7 +143,7 @@ export function scanModules(orcaDir) {
         pluginKey: meta.pluginKey,
         dir: entry,
         version: String(meta.version || '0.0.0'),
-        loaderApi: Number(meta.loaderApi || 1),
+        loaderApi: meta.loaderApi,
         layer: LAYER_ORDER[meta.layer] !== undefined ? meta.layer : 'feature',
         priority: Number.isFinite(meta.priority) ? meta.priority : 50,
         requires: meta.requires && typeof meta.requires === 'object' ? meta.requires : {},
@@ -234,6 +229,10 @@ export default async function activate(orca) {
           if (!stopped) void rebuild().catch(err => console.error('[ui-module-loader] watch rebuild', err))
         }, 250)
       })
+      watcher.on?.('error', (err) => {
+        console.error('[ui-module-loader] watch error:', err)
+        stopWatcher()
+      })
     } catch {}
   }
 
@@ -299,8 +298,6 @@ export default async function activate(orca) {
     const status = ensurePatched(indexPath(orcaDir))
     if (status === 'patched') {
       orca.log?.('UI Module Loader を適用しました。反映するには Orca を再起動してください。')
-    } else if (status === 'cue-active') {
-      orca.log?.('Chat UI Enhance の旧 index.html パッチが残っています。CUE の復元コマンド後に Orca を再起動してください。')
     }
 
     startWatcher()

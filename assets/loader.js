@@ -224,18 +224,26 @@
     })
   }
 
-  async function getEnabledPluginKeys() {
+  async function getPluginKeyStates() {
     const listFn = window.api?.plugins?.list
     if (typeof listFn !== 'function') return null
     try {
       const res = await listFn()
       const items = Array.isArray(res) ? res : Array.isArray(res?.plugins) ? res.plugins : null
       if (!items) return null
-      const keys = new Set()
+      const enabled = new Set()
+      const reconsent = new Set()
       for (const p of items) {
-        if (typeof p?.pluginKey === 'string' && p.enabled !== false && !['disabled', 'invalid', 'errored', 'pending'].includes(p.status)) keys.add(p.pluginKey)
+        if (typeof p?.pluginKey !== 'string') continue
+        if (p.needsReconsent === true) {
+          reconsent.add(p.pluginKey)
+          continue
+        }
+        if (p.enabled !== false && !['disabled', 'invalid', 'errored', 'pending'].includes(p.status)) {
+          enabled.add(p.pluginKey)
+        }
       }
-      return keys
+      return { enabled, reconsent }
     } catch {
       return null
     }
@@ -302,7 +310,7 @@
     for (const js of scripts) {
       const ok = await loadScript(modBase + js + revQ)
       if (!ok) {
-        await dispose(meta.id, definitions.get(meta.id), styleEls)
+        await dispose(meta.id, null, styleEls)
         recordError(meta.id, { phase: 'load-script', message: `Failed to load ${js}`, at: Date.now() })
         return
       }
@@ -310,7 +318,7 @@
 
     const def = definitions.get(meta.id)
     if (scripts.length > 0 && !def) {
-      await dispose(meta.id, definitions.get(meta.id), styleEls)
+      await dispose(meta.id, null, styleEls)
       recordError(meta.id, { phase: 'register', message: `Module ${meta.id} did not register`, at: Date.now() })
       return
     }
@@ -362,7 +370,7 @@
     }
 
     const disabled = new Set(Array.isArray(reg.disabledModules) ? reg.disabledModules : [])
-    const enabledKeys = await getEnabledPluginKeys()
+    const pluginStates = await getPluginKeyStates()
 
     skippedMap.clear()
     const candidates = (reg.modules || []).filter((m) => {
@@ -370,11 +378,24 @@
         skippedMap.set(m.id, { id: m.id, reason: 'disabled-by-loader' })
         return false
       }
-      if (!enabledKeys && !sameModule(active.get(m.id)?.meta, m)) {
+      if (m.loaderApi !== LOADER_API) {
+        skippedMap.set(m.id, { id: m.id, reason: 'loader-api-mismatch', expected: LOADER_API, actual: m.loaderApi })
+        notifyLoaderIssue(
+          `uml-skip:${m.id}:loader-api-mismatch`,
+          `UI Module Loader: ${m.id} skipped`,
+          `loader-api-mismatch (expected ${LOADER_API}, got ${String(m.loaderApi)})`
+        )
+        return false
+      }
+      if (!pluginStates && !sameModule(active.get(m.id)?.meta, m)) {
         skippedMap.set(m.id, { id: m.id, reason: 'plugin-state-unavailable' })
         return false
       }
-      if (enabledKeys && !enabledKeys.has(m.pluginKey)) {
+      if (pluginStates?.reconsent.has(m.pluginKey)) {
+        skippedMap.set(m.id, { id: m.id, reason: 'plugin-needs-reconsent' })
+        return false
+      }
+      if (pluginStates && !pluginStates.enabled.has(m.pluginKey)) {
         skippedMap.set(m.id, { id: m.id, reason: 'plugin-disabled' })
         return false
       }

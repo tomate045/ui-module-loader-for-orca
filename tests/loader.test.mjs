@@ -205,7 +205,7 @@ test('rebuildRegistry scans modules/*/module.json and emits registry.js', () => 
     const modDir = path.join(tmp, 'ui-module-loader', 'modules', 'tomate045.ui-runtime')
     fs.mkdirSync(modDir, { recursive: true })
     fs.writeFileSync(path.join(modDir, 'module.json'), JSON.stringify({
-      id: 'ui-runtime', pluginKey: 'tomate045.ui-runtime', version: '1.0.0',
+      id: 'ui-runtime', pluginKey: 'tomate045.ui-runtime', version: '1.0.0', loaderApi: 1,
       layer: 'runtime', priority: 0, scripts: ['core.js'], styles: ['core.css'], rev: '1234567890abcdef',
     }))
     const reg = rebuildRegistry(tmp, { safeMode: false, disabledModules: [] })
@@ -225,8 +225,8 @@ test('loader.js skips dependent when required dependency fails to mount', async 
     safeMode: false,
     disabledModules: [],
     modules: [
-      { id: 'base-rt', pluginKey: 'p.base', dir: 'p.base', version: '1.0.0', layer: 'runtime', priority: 0, requires: {}, scripts: ['base.js'], styles: [], rev: 'r1' },
-      { id: 'child-feat', pluginKey: 'p.child', dir: 'p.child', version: '1.0.0', layer: 'feature', priority: 50, requires: { 'base-rt': '^1.0.0' }, scripts: ['child.js'], styles: [], rev: 'r1' },
+      { id: 'base-rt', pluginKey: 'p.base', dir: 'p.base', version: '1.0.0', loaderApi: 1, layer: 'runtime', priority: 0, requires: {}, scripts: ['base.js'], styles: [], rev: 'r1' },
+      { id: 'child-feat', pluginKey: 'p.child', dir: 'p.child', version: '1.0.0', loaderApi: 1, layer: 'feature', priority: 50, requires: { 'base-rt': '^1.0.0' }, scripts: ['child.js'], styles: [], rev: 'r1' },
     ],
   }
   const { loader } = createLoaderSandbox({
@@ -272,7 +272,7 @@ test('loader.js clears stale definition before reload so failed register() does 
           safeMode: false,
           disabledModules: [],
           modules: [
-            { id: 'demo', pluginKey: 'p.demo', dir: 'p.demo', version: '1.0.0', layer: 'feature', priority: 50, requires: {}, scripts: ['demo.js'], styles: [], rev },
+            { id: 'demo', pluginKey: 'p.demo', dir: 'p.demo', version: '1.0.0', loaderApi: 1, layer: 'feature', priority: 50, requires: {}, scripts: ['demo.js'], styles: [], rev },
           ],
         })
       } else if (src.includes('demo.js')) {
@@ -307,7 +307,7 @@ test('loader.js distinguishes empty enabled-plugins list ([]) from fetch failure
     safeMode: false,
     disabledModules: [],
     modules: [
-      { id: 'demo', pluginKey: 'p.demo', dir: 'p.demo', version: '1.0.0', layer: 'feature', priority: 50, requires: {}, scripts: ['demo.js'], styles: [], rev: 'r1' },
+      { id: 'demo', pluginKey: 'p.demo', dir: 'p.demo', version: '1.0.0', loaderApi: 1, layer: 'feature', priority: 50, requires: {}, scripts: ['demo.js'], styles: [], rev: 'r1' },
     ],
   }
   const { loader } = createLoaderSandbox({
@@ -337,7 +337,7 @@ test('loader.js distinguishes empty enabled-plugins list ([]) from fetch failure
 })
 
 test('reloads changed origin and rolls back partial styling and mount failures', async () => {
-  const mod = { id: 'demo', pluginKey: 'a.demo', dir: 'a.demo', version: '1.0.0', layer: 'feature', priority: 10, requires: {}, scripts: ['demo.js'], styles: ['demo.css'], rev: 'same' }
+  const mod = { id: 'demo', pluginKey: 'a.demo', dir: 'a.demo', version: '1.0.0', loaderApi: 1, layer: 'feature', priority: 10, requires: {}, scripts: ['demo.js'], styles: ['demo.css'], rev: 'same' }
   let mounts = 0, cleaned = 0
   const { loader, sandbox } = createLoaderSandbox({
     pluginsList: async () => [{ pluginKey: mod.pluginKey, enabled: true }],
@@ -543,6 +543,153 @@ test('commands return user-facing strings and restore-orca closes watcher before
 
   await new Promise((r) => setTimeout(r, 320))
   assert.equal(fs.existsSync(sharedDir(tmp)), false, 'watcher must not recreate ui-module-loader after restore-orca')
+})
+
+test('regression: fs.watch error stops watcher safely and failed multi-script load does not call unmount before mount', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oul-err-'))
+  const origOrcaDir = process.env.ORCA_APP_DIR
+  const origWatch = fs.watch
+  t.after(() => {
+    deactivate()
+    fs.watch = origWatch
+    if (origOrcaDir === undefined) delete process.env.ORCA_APP_DIR
+    else process.env.ORCA_APP_DIR = origOrcaDir
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  const rendererDir = path.join(tmp, 'resources', 'app.asar.unpacked', 'out', 'renderer')
+  fs.mkdirSync(rendererDir, { recursive: true })
+  const idx = path.join(rendererDir, 'index.html')
+  const sample = [
+    '<!doctype html>', '<html>', '  <head>',
+    ...Array.from({ length: 25 }, (_, i) => `    <link rel="modulepreload" href="./assets/c${i}.js">`),
+    '  </head>', '  <body><div id="root"></div></body>', '</html>',
+  ].join('\n')
+  fs.writeFileSync(idx, Buffer.from(sample, 'utf8'))
+  process.env.ORCA_APP_DIR = tmp
+
+  let watcherErrHandler = null
+  let watcherClosed = 0
+  fs.watch = () => ({
+    on(ev, fn) { if (ev === 'error') watcherErrHandler = fn },
+    close() { watcherClosed++ },
+  })
+  const origConsoleError = console.error
+  console.error = () => {}
+  t.after(() => { console.error = origConsoleError })
+
+  await activate({
+    settings: { async get() { return undefined }, onDidChange() { return () => {} } },
+    events: { on() { return { dispose() {} } } },
+    commands: { register() { return { dispose() {} } } },
+    log() {},
+  })
+  assert.equal(typeof watcherErrHandler, 'function')
+  watcherErrHandler(new Error('ENOENT'))
+  assert.equal(watcherClosed, 1)
+
+  let unmountCalls = 0
+  const { loader, sandbox } = createLoaderSandbox({
+    pluginsList: async () => [{ pluginKey: 'p.multi', enabled: true }],
+    onScript(src, sb) {
+      if (src.includes('registry.js')) {
+        sb.window.__uiModuleLoaderReceiveRegistry({
+          loaderApi: 1,
+          safeMode: false,
+          disabledModules: [],
+          modules: [
+            { id: 'multi', pluginKey: 'p.multi', dir: 'p.multi', version: '1.0.0', loaderApi: 1, layer: 'feature', priority: 50, requires: {}, scripts: ['a.js', 'b.js'], styles: ['a.css'], rev: 'r1' },
+          ],
+        })
+        return true
+      }
+      if (src.includes('a.js')) {
+        sb.window.UIModuleLoader.register({ id: 'multi', mount() {}, unmount() { unmountCalls++ } })
+        return true
+      }
+      if (src.includes('b.js')) return false
+      return true
+    },
+  })
+  await new Promise((r) => setTimeout(r, 20))
+  await loader.sync()
+  assert.equal(unmountCalls, 0, 'unmount must not be called when mount was never invoked')
+  assert.equal(loader.inspect().active.length, 0)
+  assert.equal(loader.inspect().errors.find((e) => e.id === 'multi')?.phase, 'load-script')
+  assert.equal(sandbox.document.head.querySelectorAll().length, 0)
+})
+
+test('regression: skips unsupported or non-numeric/missing loaderApi and needsReconsent plugins while keeping valid modules', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oul-api-'))
+  try {
+    const cases = [
+      ['p.zero', { id: 'zero', pluginKey: 'p.zero', version: '1.0.0', loaderApi: 0 }],
+      ['p.missing', { id: 'missing', pluginKey: 'p.missing', version: '1.0.0' }],
+      ['p.str', { id: 'str', pluginKey: 'p.str', version: '1.0.0', loaderApi: '1' }],
+      ['p.null', { id: 'nullapi', pluginKey: 'p.null', version: '1.0.0', loaderApi: null }],
+    ]
+    for (const [dirName, meta] of cases) {
+      const modDir = path.join(tmp, 'ui-module-loader', 'modules', dirName)
+      fs.mkdirSync(modDir, { recursive: true })
+      fs.writeFileSync(path.join(modDir, 'module.json'), JSON.stringify({
+        ...meta, layer: 'feature', priority: 50, scripts: [], styles: [], rev: 'r1',
+      }))
+    }
+    const reg = rebuildRegistry(tmp)
+    assert.strictEqual(reg.modules.find((m) => m.id === 'zero')?.loaderApi, 0)
+    assert.strictEqual(reg.modules.find((m) => m.id === 'missing')?.loaderApi, undefined)
+    assert.strictEqual(reg.modules.find((m) => m.id === 'str')?.loaderApi, '1')
+    assert.strictEqual(reg.modules.find((m) => m.id === 'nullapi')?.loaderApi, null)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+
+  const mounted = []
+  const { loader } = createLoaderSandbox({
+    pluginsList: async () => [
+      { pluginKey: 'p.ok', enabled: true, status: 'running', needsReconsent: false },
+      { pluginKey: 'p.reconsent', enabled: true, status: 'running', needsReconsent: true },
+      { pluginKey: 'p.future', enabled: true, status: 'running' },
+      { pluginKey: 'p.zero', enabled: true, status: 'running' },
+      { pluginKey: 'p.missing', enabled: true, status: 'running' },
+      { pluginKey: 'p.str', enabled: true, status: 'running' },
+      { pluginKey: 'p.null', enabled: true, status: 'running' },
+    ],
+    onScript(src, sb) {
+      if (src.includes('registry.js')) {
+        sb.window.__uiModuleLoaderReceiveRegistry({
+          loaderApi: 1,
+          safeMode: false,
+          disabledModules: [],
+          modules: [
+            { id: 'ok', pluginKey: 'p.ok', dir: 'p.ok', version: '1.0.0', loaderApi: 1, layer: 'feature', priority: 10, requires: {}, scripts: ['ok.js'], styles: [], rev: 'r1' },
+            { id: 'reconsent', pluginKey: 'p.reconsent', dir: 'p.reconsent', version: '1.0.0', loaderApi: 1, layer: 'feature', priority: 20, requires: {}, scripts: ['reconsent.js'], styles: [], rev: 'r1' },
+            { id: 'future', pluginKey: 'p.future', dir: 'p.future', version: '1.0.0', loaderApi: 2, layer: 'feature', priority: 30, requires: {}, scripts: ['future.js'], styles: [], rev: 'r1' },
+            { id: 'zero', pluginKey: 'p.zero', dir: 'p.zero', version: '1.0.0', loaderApi: 0, layer: 'feature', priority: 40, requires: {}, scripts: ['zero.js'], styles: [], rev: 'r1' },
+            { id: 'missing', pluginKey: 'p.missing', dir: 'p.missing', version: '1.0.0', layer: 'feature', priority: 50, requires: {}, scripts: ['missing.js'], styles: [], rev: 'r1' },
+            { id: 'str', pluginKey: 'p.str', dir: 'p.str', version: '1.0.0', loaderApi: '1', layer: 'feature', priority: 60, requires: {}, scripts: ['str.js'], styles: [], rev: 'r1' },
+            { id: 'nullapi', pluginKey: 'p.null', dir: 'p.null', version: '1.0.0', loaderApi: null, layer: 'feature', priority: 70, requires: {}, scripts: ['nullapi.js'], styles: [], rev: 'r1' },
+          ],
+        })
+        return true
+      }
+      const m = src.match(/\/([^/]+)\.js/)
+      if (m) {
+        sb.window.UIModuleLoader.register({ id: m[1], mount() { mounted.push(m[1]) } })
+      }
+      return true
+    },
+  })
+
+  await new Promise((r) => setTimeout(r, 20))
+  await loader.sync()
+  const info = loader.inspect()
+  assert.deepEqual(mounted, ['ok'])
+  assert.deepEqual(Array.from(info.active, (m) => m.id), ['ok'])
+  assert.equal(info.skipped.find((s) => s.id === 'reconsent')?.reason, 'plugin-needs-reconsent')
+  for (const id of ['future', 'zero', 'missing', 'str', 'nullapi']) {
+    assert.equal(info.skipped.find((s) => s.id === id)?.reason, 'loader-api-mismatch', `${id} must be rejected`)
+  }
 })
 
 
