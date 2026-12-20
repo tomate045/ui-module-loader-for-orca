@@ -6,6 +6,8 @@ Windows 版 Orca（1.4.274+）で複数の UI 拡張プラグインを競合な�
 
 `index.html` への 1 行ローダー挿入と `ui-module-loader/registry.js` の管理を一元化し、各 UI プラグインが本体を直接書き換えることによる競合を防ぎます。
 
+導入版は起動時とプラグイン更新時に、同じプロファイルの `plugins.lock.json` から UI Runtime・Chat Prompt Suggest・Gemini Web Mode の導入先を特定し、各 `assets/ui-module.json` に記載されたファイルを配置します。有効状態と再承認の要否は実行前に Orca API で確認します。Chat UI Enhance は本体の互換性検査後に自身で配置します。更新を検知できなかった場合は「モジュール一覧を再構築」を実行してください。
+
 ## 主な機能
 
 - **単一エントリ管理**: `index.html` へのローダー挿入とバックアップ（`index.html.uml-orig`）をこのプラグインだけで管理

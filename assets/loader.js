@@ -196,15 +196,18 @@
     })
   }
 
-  function insertStyleInLayerOrder(link, layer) {
+  function insertStyleInLayerOrder(link, layer, order) {
     const rank = LAYER_ORDER[layer] ?? 50
     const existing = [...document.head.querySelectorAll('link[data-uml-style]')]
-    const before = existing.find((el) => (LAYER_ORDER[el.dataset.umlLayer] ?? 50) > rank)
+    const before = existing.find((el) => {
+      const otherRank = LAYER_ORDER[el.dataset.umlLayer] ?? 50
+      return otherRank > rank || (otherRank === rank && order.get(el.dataset.umlStyle) > order.get(link.dataset.umlStyle))
+    })
     if (before) document.head.insertBefore(link, before)
     else document.head.appendChild(link)
   }
 
-  function loadStyle(url, modId, layer) {
+  function loadStyle(url, modId, layer, order) {
     return new Promise((resolve) => {
       const link = document.createElement('link')
       link.rel = 'stylesheet'
@@ -220,7 +223,7 @@
       const timer = setTimeout(() => done(false), 8000)
       link.onload = () => done(true)
       link.onerror = () => done(false)
-      insertStyleInLayerOrder(link, layer)
+      insertStyleInLayerOrder(link, layer, order)
     })
   }
 
@@ -282,7 +285,7 @@
     return affected
   }
 
-  async function mountModule(meta) {
+  async function mountModule(meta, order) {
     const reqIds = Object.keys(meta.requires || {})
     const missingActiveDep = reqIds.find((depId) => !active.has(depId))
     if (missingActiveDep) {
@@ -296,7 +299,7 @@
     const styleEls = []
 
     for (const css of meta.styles || []) {
-      const el = await loadStyle(modBase + css + revQ, meta.id, meta.layer)
+      const el = await loadStyle(modBase + css + revQ, meta.id, meta.layer, order)
       if (!el) {
         await dispose(meta.id, null, styleEls)
         recordError(meta.id, { phase: 'load-style', message: 'Failed to load ' + css, at: Date.now() })
@@ -430,8 +433,9 @@
     for (const id of [...active.keys()].reverse()) {
       if (toReload.has(id)) await unmountModule(id)
     }
+    const order = new Map(ordered.map((mod, i) => [mod.id, i]))
     for (const mod of ordered) {
-      if (toReload.has(mod.id) && !active.has(mod.id)) await mountModule(mod)
+      if (toReload.has(mod.id) && !active.has(mod.id)) await mountModule(mod, order)
     }
   }
 

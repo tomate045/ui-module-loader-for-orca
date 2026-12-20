@@ -6,6 +6,7 @@ import path from 'node:path'
 import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
 import activate, {
+  collectInstalled,
   deactivate,
   renderPatchedIndex,
   ensurePatched,
@@ -13,6 +14,38 @@ import activate, {
   rebuildRegistry,
   sharedDir,
 } from '../main.mjs'
+
+test('rebuild from installed packages without workers, reject stale and malformed entries', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uml-installed-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const root = path.join(dir, 'plugins')
+  const plugins = {}
+  const lock = () => fs.writeFileSync(path.join(root, 'plugins.lock.json'), JSON.stringify({ plugins }))
+  const ids = ['ui-runtime', 'gemini-web-mode', 'chat-prompt-suggest']
+  for (const id of ids) {
+    const pluginKey = 'tomate045.' + id
+    const contentHash = 'a'.repeat(64)
+    plugins[pluginKey] = { pluginKey, contentHash, version: '1.0.0' }
+    const pkg = path.join(root, pluginKey, contentHash)
+    fs.mkdirSync(path.join(pkg, 'assets'), { recursive: true })
+    fs.writeFileSync(path.join(pkg, 'orca-plugin.json'), JSON.stringify({ id, publisher: 'tomate045', version: '1.0.0' }))
+    fs.writeFileSync(path.join(pkg, 'assets/ui-module.json'), JSON.stringify({ id, scripts: ['app.js'], styles: [] }))
+    fs.writeFileSync(path.join(pkg, 'assets/app.js'), id)
+  }
+  lock()
+  const pull = () => rebuildRegistry(dir, collectInstalled(dir, root)).modules
+  assert.equal(pull().length, 3)
+  const file = path.join(sharedDir(dir), 'modules/tomate045.ui-runtime/app.js')
+  fs.writeFileSync(file, 'broken')
+  pull()
+  assert.equal(fs.readFileSync(file, 'utf8'), 'ui-runtime')
+  fs.utimesSync(file, 1, 1)
+  delete plugins['tomate045.gemini-web-mode']
+  plugins['tomate045.chat-prompt-suggest'].contentHash = '../invalid'
+  lock()
+  assert.deepEqual(pull().map(m => m.id), ['ui-runtime'])
+  assert.equal(fs.statSync(file).mtimeMs, 1000)
+})
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const LOADER_SRC = fs.readFileSync(path.join(__dirname, '..', 'assets', 'loader.js'), 'utf8')
@@ -334,6 +367,23 @@ test('loader.js distinguishes empty enabled-plugins list ([]) from fetch failure
   await loader.sync()
   assert.equal(loader.inspect().active.length, 0)
   assert.equal(loader.inspect().skipped[0].reason, 'plugin-state-unavailable')
+})
+
+test('reloading one module preserves same-layer stylesheet order', async () => {
+  const modules = ['a','b'].map(id => ({ id, dir: id, pluginKey: id, version: '1.0.0', loaderApi: 1, layer: 'feature', priority: 50, requires: {}, scripts: [], styles: ['main.css'], rev: '1' }))
+  const { loader, sandbox } = createLoaderSandbox({
+    pluginsList: async () => modules.map(({pluginKey}) => ({ pluginKey, enabled: true })),
+    onScript(src, sb) {
+      sb.window.__uiModuleLoaderReceiveRegistry({ modules: modules.map(m => ({ ...m })) })
+      return true
+    },
+  })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const order = () => sandbox.document.head.querySelectorAll().map(el => el.dataset.umlStyle)
+  assert.deepEqual(order(), ['a', 'b'])
+  modules[0].rev = '2'
+  await loader.sync()
+  assert.deepEqual(order(), ['a', 'b'])
 })
 
 test('reloads changed origin and rolls back partial styling and mount failures', async () => {
@@ -692,4 +742,32 @@ test('regression: skips unsupported or non-numeric/missing loaderApi and needsRe
   }
 })
 
+test('publishAssets rejects invalid asset names and removes stale assets on update', async () => {
+  const { publishAssets } = await import('../ui-module-publisher.mjs')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uml-pub-'))
+  try {
+    const src = path.join(tmp, 'src')
+    const orcaDir = path.join(tmp, 'orca')
+    fs.mkdirSync(src, { recursive: true })
+    fs.writeFileSync(path.join(src, 'old.js'), 'console.log(1)\n')
+    fs.writeFileSync(path.join(src, 'new.js'), 'console.log(2)\n')
+    assert.throws(() => publishAssets(orcaDir, src, {
+      id: 'demo', pluginKey: 'tomate045.demo', version: '1.0.0', scripts: ['../evil.js'], styles: [],
+    }), /Invalid asset file name/)
+
+    publishAssets(orcaDir, src, {
+      id: 'demo', pluginKey: 'tomate045.demo', version: '1.0.0', scripts: ['old.js'], styles: [],
+    })
+    const modDir = path.join(orcaDir, 'ui-module-loader', 'modules', 'tomate045.demo')
+    assert.ok(fs.existsSync(path.join(modDir, 'old.js')))
+
+    publishAssets(orcaDir, src, {
+      id: 'demo', pluginKey: 'tomate045.demo', version: '1.1.0', scripts: ['new.js'], styles: [],
+    })
+    assert.ok(fs.existsSync(path.join(modDir, 'new.js')))
+    assert.equal(fs.existsSync(path.join(modDir, 'old.js')), false)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
 

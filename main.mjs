@@ -2,9 +2,44 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { publishAssets, readManifest } from './ui-module-publisher.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ASSETS_SRC = path.join(__dirname, 'assets')
+const pluginsRoot = /^[a-f0-9]{64}$/i.test(path.basename(__dirname)) &&
+  path.basename(path.resolve(__dirname, '../..')) === 'plugins'
+  ? path.resolve(__dirname, '../..') : null
+const managed = ['ui-runtime', 'chat-prompt-suggest', 'gemini-web-mode']
+  .map(id => 'tomate045.' + id)
+
+// Only stage data from known installed packages. The renderer checks live
+// enablement and consent before executing any of these scripts.
+export function collectInstalled(orcaDir, root) {
+  const { plugins } = JSON.parse(fs.readFileSync(path.join(root, 'plugins.lock.json'), 'utf8'))
+  if (!plugins || typeof plugins !== 'object' || Array.isArray(plugins)) throw Error('Invalid plugins.lock.json')
+  const staged = new Set()
+  const errors = []
+  for (const key of managed) {
+    const entry = plugins[key]
+    if (!entry) continue
+    try {
+      if (entry.pluginKey !== key || !/^[a-f0-9]{64}$/i.test(entry.contentHash)) throw Error('Invalid lock entry')
+      const dir = path.join(root, key, entry.contentHash)
+      const pkg = readManifest(dir)
+      const assets = path.join(dir, 'assets')
+      const spec = JSON.parse(fs.readFileSync(path.join(assets, 'ui-module.json'), 'utf8'))
+      if (pkg.publisher + '.' + pkg.id !== key || pkg.id !== spec.id || pkg.version !== entry.version ||
+          !Array.isArray(spec.scripts) || !spec.scripts.length || !Array.isArray(spec.styles) ||
+          !spec.scripts.every(s => typeof s === 'string' && /^[\w-]+\.js$/.test(s)) ||
+          !spec.styles.every(s => typeof s === 'string' && /^[\w-]+\.css$/.test(s))) {
+        throw Error('Invalid UI module')
+      }
+      publishAssets(orcaDir, assets, { ...spec, pluginKey: key, version: pkg.version }, { installed: true })
+      staged.add(key)
+    } catch (err) { errors.push(key + ': ' + err.message) }
+  }
+  return { staged, errors }
+}
 export const LOADER_API = 1
 export const LOADER_VERSION = '0.1.2'
 const SCRIPT_TAG = '<script data-uml="1" src="../../../../ui-module-loader/loader.js"></script>'
@@ -151,7 +186,9 @@ export function scanModules(orcaDir) {
         styles: Array.isArray(meta.styles) ? meta.styles.filter((s) => typeof s === 'string') : [],
         rev: typeof meta.rev === 'string' ? meta.rev : '',
       })
-    } catch {}
+    } catch (err) {
+      console.warn('[ui-module-loader] scanModules skip:', entry, err?.message || err)
+    }
   }
   return list
 }
@@ -159,7 +196,9 @@ export function scanModules(orcaDir) {
 export function rebuildRegistry(orcaDir, options = {}) {
   const safeMode = Boolean(options.safeMode)
   const disabledModules = Array.isArray(options.disabledModules) ? options.disabledModules : []
-  const modules = scanModules(orcaDir)
+  const modules = scanModules(orcaDir).filter(m => !options.staged ||
+    (!managed.includes(m.dir) && !managed.includes(m.pluginKey)) ||
+    (m.dir === m.pluginKey && options.staged.has(m.dir)))
   const payload = {
     loaderApi: LOADER_API,
     loaderVersion: LOADER_VERSION,
@@ -197,16 +236,43 @@ export function deactivate() {
 export default async function activate(orca) {
   activeCleanup?.()
   const orcaDir = findOrcaDir()
-  if (!orcaDir) return
+  const report = async (text, tooltip) => {
+    if (text) orca.log?.(text + ' ' + tooltip)
+    try {
+      await orca.host?.call?.('statusBar.update', text
+        ? { id: 'setup', text, tooltip, visible: true }
+        : { id: 'setup', visible: false })
+    } catch (err) { console.error('[ui-module-loader] status', err) }
+  }
+  if (!orcaDir) return report('UI Module Loader: 配置失敗', 'Orca の index.html が見つかりません。')
 
   let stopped = false
+  let setupError = ''
+  let patchStatus = ''
+  const notifySetup = () => {
+    if (patchStatus === 'patched') {
+      return report(
+        setupError ? 'UI Module Loader: Orca の再起動が必要です（配置失敗あり）' : 'UI Module Loader: Orca の再起動が必要です',
+        setupError || 'UI モジュールの読み込みを有効にします。',
+      )
+    }
+    if (patchStatus !== 'already-patched') return report('UI Module Loader: 適用失敗', patchStatus)
+    return setupError ? report('UI Module Loader: 配置失敗', setupError) : report()
+  }
   let generation = 0
   let watcher = null
+  let lockWatcher = null
   let timer = null
+  let suppressWatch = false
+  let lastStaged = null
   const disposables = []
   const track = (d) => { if (d) disposables.push(d) }
 
   const stopWatcher = () => {
+    if (lockWatcher) {
+      try { lockWatcher.close() } catch {}
+      lockWatcher = null
+    }
     if (timer !== null) {
       clearTimeout(timer)
       timer = null
@@ -220,20 +286,33 @@ export default async function activate(orca) {
   const startWatcher = () => {
     if (stopped || watcher) return
     const modsDir = path.join(sharedDir(orcaDir), 'modules')
+    const schedule = () => {
+      if (stopped || suppressWatch) return
+      if (timer !== null) clearTimeout(timer)
+      timer = setTimeout(() => {
+        timer = null
+        if (!stopped) void rebuild().catch(err => console.error('[ui-module-loader] watch rebuild', err))
+      }, 250)
+    }
     try {
-      watcher = fs.watch(modsDir, { recursive: true }, () => {
-        if (stopped) return
-        if (timer !== null) clearTimeout(timer)
-        timer = setTimeout(() => {
-          timer = null
-          if (!stopped) void rebuild().catch(err => console.error('[ui-module-loader] watch rebuild', err))
-        }, 250)
-      })
+      watcher = fs.watch(modsDir, { recursive: true }, schedule)
       watcher.on?.('error', (err) => {
         console.error('[ui-module-loader] watch error:', err)
         stopWatcher()
       })
-    } catch {}
+    } catch (err) { console.error('[ui-module-loader] watch setup', err) }
+    if (pluginsRoot && !lockWatcher) {
+      try {
+        lockWatcher = fs.watch(pluginsRoot, (_event, name) => {
+          if (!name || name === 'plugins.lock.json') schedule()
+        })
+        lockWatcher.on?.('error', (err) => {
+          console.error('[ui-module-loader] lock watch', err)
+          try { lockWatcher?.close() } catch {}
+          lockWatcher = null
+        })
+      } catch (err) { console.error('[ui-module-loader] lock watch setup', err) }
+    }
   }
 
   const cleanup = () => {
@@ -256,7 +335,27 @@ export default async function activate(orca) {
     const request = ++generation
     const options = await readOptions(orca)
     if (stopped) return { modules: scanModules(orcaDir) }
-    return request === generation ? rebuildRegistry(orcaDir, options) : { modules: scanModules(orcaDir) }
+    if (request !== generation) return { modules: scanModules(orcaDir) }
+    if (pluginsRoot) {
+      const previous = setupError
+      let collectFailed = false
+      suppressWatch = true
+      try {
+        const { staged, errors } = collectInstalled(orcaDir, pluginsRoot)
+        lastStaged = staged
+        options.staged = staged
+        setupError = errors.join('\n')
+      } catch (err) {
+        collectFailed = true
+        setupError = String(err)
+        if (lastStaged) options.staged = lastStaged
+      } finally {
+        suppressWatch = false
+      }
+      if (patchStatus && previous !== setupError) void notifySetup()
+      if (collectFailed && !lastStaged) return { modules: scanModules(orcaDir) }
+    }
+    return rebuildRegistry(orcaDir, options)
   }
   track(orca.settings?.onDidChange?.(() => {
     if (!stopped) void rebuild().catch(err => console.error('[ui-module-loader] settings', err))
@@ -293,16 +392,15 @@ export default async function activate(orca) {
 
   try {
     syncLoaderAssets(orcaDir)
+    // Observe modules before the first scan, including concurrent worker launches.
+    startWatcher()
     await rebuild()
     if (stopped) return cleanup
-    const status = ensurePatched(indexPath(orcaDir))
-    if (status === 'patched') {
-      orca.log?.('UI Module Loader を適用しました。反映するには Orca を再起動してください。')
-    }
-
-    startWatcher()
+    patchStatus = ensurePatched(indexPath(orcaDir))
+    await notifySetup()
   } catch (err) {
     console.error('[ui-module-loader] activate error:', err)
+    if (!stopped) await report('UI Module Loader: 配置失敗', String(err))
   }
   return cleanup
 }
