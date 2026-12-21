@@ -9,32 +9,36 @@ const ASSETS_SRC = path.join(__dirname, 'assets')
 const pluginsRoot = /^[a-f0-9]{64}$/i.test(path.basename(__dirname)) &&
   path.basename(path.resolve(__dirname, '../..')) === 'plugins'
   ? path.resolve(__dirname, '../..') : null
-const managed = ['ui-runtime', 'chat-prompt-suggest', 'gemini-web-mode']
-  .map(id => 'tomate045.' + id)
 
-// Only stage data from known installed packages. The renderer checks live
-// enablement and consent before executing any of these scripts.
+const SAFE_ASSET_RE = /^(?!.*\.\.)[A-Za-z0-9._-]+$/
+const isSafeAsset = (name, ext) => typeof name === 'string' && SAFE_ASSET_RE.test(name) && (!ext || name.endsWith(ext))
+
+// Stage UI modules declared by installed plugins (assets/ui-module.json).
+// The renderer checks live enablement and consent before executing any of these scripts.
 export function collectInstalled(orcaDir, root) {
   const { plugins } = JSON.parse(fs.readFileSync(path.join(root, 'plugins.lock.json'), 'utf8'))
   if (!plugins || typeof plugins !== 'object' || Array.isArray(plugins)) throw Error('Invalid plugins.lock.json')
   const staged = new Set()
   const errors = []
-  for (const key of managed) {
-    const entry = plugins[key]
+  for (const [key, entry] of Object.entries(plugins)) {
     if (!entry) continue
     try {
       if (entry.pluginKey !== key || !/^[a-f0-9]{64}$/i.test(entry.contentHash)) throw Error('Invalid lock entry')
       const dir = path.join(root, key, entry.contentHash)
-      const pkg = readManifest(dir)
       const assets = path.join(dir, 'assets')
-      const spec = JSON.parse(fs.readFileSync(path.join(assets, 'ui-module.json'), 'utf8'))
-      if (pkg.publisher + '.' + pkg.id !== key || pkg.id !== spec.id || pkg.version !== entry.version ||
-          !Array.isArray(spec.scripts) || !spec.scripts.length || !Array.isArray(spec.styles) ||
-          !spec.scripts.every(s => typeof s === 'string' && /^[\w-]+\.js$/.test(s)) ||
-          !spec.styles.every(s => typeof s === 'string' && /^[\w-]+\.css$/.test(s))) {
+      const specPath = path.join(assets, 'ui-module.json')
+      if (!fs.existsSync(specPath)) continue
+      const pkg = readManifest(dir)
+      const spec = JSON.parse(fs.readFileSync(specPath, 'utf8'))
+      if (!key.endsWith('.' + pkg.id) || key.length <= pkg.id.length + 1 ||
+          pkg.id !== spec.id || pkg.version !== entry.version ||
+          !Array.isArray(spec.scripts) || !Array.isArray(spec.styles) ||
+          (!spec.scripts.length && !spec.styles.length) ||
+          !spec.scripts.every(s => isSafeAsset(s, '.js')) ||
+          !spec.styles.every(s => isSafeAsset(s, '.css'))) {
         throw Error('Invalid UI module')
       }
-      publishAssets(orcaDir, assets, { ...spec, pluginKey: key, version: pkg.version }, { installed: true })
+      publishAssets(orcaDir, assets, { ...spec, pluginKey: key, version: pkg.version, managed: true }, { installed: true })
       staged.add(key)
     } catch (err) { errors.push(key + ': ' + err.message) }
   }
@@ -114,7 +118,7 @@ export function ensurePatched(idxFile) {
   const cur = fs.readFileSync(idxFile)
 
   if (isPatched(cur)) {
-    if (!fs.existsSync(bakFile)) return 'already-patched'
+    if (!fs.existsSync(bakFile)) return 'backup-missing'
     const orig = fs.readFileSync(bakFile)
     const expected = renderPatchedIndex(orig)
     if (expected && expected.equals(cur)) return 'already-patched'
@@ -181,10 +185,11 @@ export function scanModules(orcaDir) {
         loaderApi: meta.loaderApi,
         layer: LAYER_ORDER[meta.layer] !== undefined ? meta.layer : 'feature',
         priority: Number.isFinite(meta.priority) ? meta.priority : 50,
-        requires: meta.requires && typeof meta.requires === 'object' ? meta.requires : {},
-        scripts: Array.isArray(meta.scripts) ? meta.scripts.filter((s) => typeof s === 'string') : [],
-        styles: Array.isArray(meta.styles) ? meta.styles.filter((s) => typeof s === 'string') : [],
+        requires: meta.requires && typeof meta.requires === 'object' && !Array.isArray(meta.requires) ? meta.requires : {},
+        scripts: Array.isArray(meta.scripts) ? meta.scripts.filter((s) => isSafeAsset(s, '.js')) : [],
+        styles: Array.isArray(meta.styles) ? meta.styles.filter((s) => isSafeAsset(s, '.css')) : [],
         rev: typeof meta.rev === 'string' ? meta.rev : '',
+        ...(meta.managed === true ? { managed: true } : {}),
       })
     } catch (err) {
       console.warn('[ui-module-loader] scanModules skip:', entry, err?.message || err)
@@ -196,9 +201,9 @@ export function scanModules(orcaDir) {
 export function rebuildRegistry(orcaDir, options = {}) {
   const safeMode = Boolean(options.safeMode)
   const disabledModules = Array.isArray(options.disabledModules) ? options.disabledModules : []
-  const modules = scanModules(orcaDir).filter(m => !options.staged ||
-    (!managed.includes(m.dir) && !managed.includes(m.pluginKey)) ||
-    (m.dir === m.pluginKey && options.staged.has(m.dir)))
+  const modules = scanModules(orcaDir)
+    .filter(m => !options.staged || !m.managed || (m.dir === m.pluginKey && options.staged.has(m.dir)))
+    .map(({ managed: _managed, ...rest }) => rest)
   const payload = {
     loaderApi: LOADER_API,
     loaderVersion: LOADER_VERSION,
@@ -247,9 +252,11 @@ export default async function activate(orca) {
   if (!orcaDir) return report('UI Module Loader: 配置失敗', 'Orca の index.html が見つかりません。')
 
   let stopped = false
+  let restored = false
   let setupError = ''
   let patchStatus = ''
   const notifySetup = () => {
+    if (restored) return report()
     if (patchStatus === 'patched') {
       return report(
         setupError ? 'UI Module Loader: Orca の再起動が必要です（配置失敗あり）' : 'UI Module Loader: Orca の再起動が必要です',
@@ -263,16 +270,15 @@ export default async function activate(orca) {
   let watcher = null
   let lockWatcher = null
   let timer = null
-  let suppressWatch = false
+  let suppressModsUntil = 0
   let lastStaged = null
+  let lastRegistrySig = ''
+  let lastRegistryPayload = null
+  let inflightRebuild = null
   const disposables = []
   const track = (d) => { if (d) disposables.push(d) }
 
-  const stopWatcher = () => {
-    if (lockWatcher) {
-      try { lockWatcher.close() } catch {}
-      lockWatcher = null
-    }
+  const stopModsWatcher = () => {
     if (timer !== null) {
       clearTimeout(timer)
       timer = null
@@ -283,28 +289,42 @@ export default async function activate(orca) {
     }
   }
 
+  const stopWatcher = () => {
+    if (lockWatcher) {
+      try { lockWatcher.close() } catch {}
+      lockWatcher = null
+    }
+    stopModsWatcher()
+  }
+
   const startWatcher = () => {
-    if (stopped || watcher) return
+    if (stopped || restored || watcher) return
     const modsDir = path.join(sharedDir(orcaDir), 'modules')
-    const schedule = () => {
-      if (stopped || suppressWatch) return
+    const isManagedWatchPath = (name) => {
+      if (!name) return true
+      const norm = String(name).replace(/\\/g, '/')
+      return [...(lastStaged || [])].some((key) => norm === key || norm.startsWith(key + '/'))
+    }
+    const schedule = (fromMods = false, name = '') => {
+      if (stopped || restored) return
+      if (fromMods && Date.now() < suppressModsUntil && isManagedWatchPath(name)) return
       if (timer !== null) clearTimeout(timer)
       timer = setTimeout(() => {
         timer = null
-        if (!stopped) void rebuild().catch(err => console.error('[ui-module-loader] watch rebuild', err))
+        if (!stopped && !restored) void rebuild().catch(err => console.error('[ui-module-loader] watch rebuild', err))
       }, 250)
     }
     try {
-      watcher = fs.watch(modsDir, { recursive: true }, schedule)
+      watcher = fs.watch(modsDir, { recursive: true }, (_event, name) => schedule(true, name))
       watcher.on?.('error', (err) => {
         console.error('[ui-module-loader] watch error:', err)
-        stopWatcher()
+        stopModsWatcher()
       })
     } catch (err) { console.error('[ui-module-loader] watch setup', err) }
     if (pluginsRoot && !lockWatcher) {
       try {
         lockWatcher = fs.watch(pluginsRoot, (_event, name) => {
-          if (!name || name === 'plugins.lock.json') schedule()
+          if (!name || name === 'plugins.lock.json') schedule(false)
         })
         lockWatcher.on?.('error', (err) => {
           console.error('[ui-module-loader] lock watch', err)
@@ -330,45 +350,71 @@ export default async function activate(orca) {
   }
   activeCleanup = cleanup
 
-  const rebuild = async () => {
-    if (stopped) return { modules: scanModules(orcaDir) }
+  const rebuild = () => {
+    if (stopped || restored) return Promise.resolve({ modules: [] })
     const request = ++generation
-    const options = await readOptions(orca)
-    if (stopped) return { modules: scanModules(orcaDir) }
-    if (request !== generation) return { modules: scanModules(orcaDir) }
-    if (pluginsRoot) {
-      const previous = setupError
-      let collectFailed = false
-      suppressWatch = true
-      try {
-        const { staged, errors } = collectInstalled(orcaDir, pluginsRoot)
-        lastStaged = staged
-        options.staged = staged
-        setupError = errors.join('\n')
-      } catch (err) {
-        collectFailed = true
-        setupError = String(err)
-        if (lastStaged) options.staged = lastStaged
-      } finally {
-        suppressWatch = false
+    const run = (async () => {
+      const options = await readOptions(orca)
+      if (stopped || restored) return { modules: [] }
+      if (request !== generation) return inflightRebuild ? inflightRebuild : { modules: scanModules(orcaDir) }
+      if (pluginsRoot) {
+        const previous = setupError
+        let collectFailed = false
+        suppressModsUntil = Date.now() + 600
+        try {
+          const { staged, errors } = collectInstalled(orcaDir, pluginsRoot)
+          lastStaged = staged
+          options.staged = staged
+          setupError = errors.join('\n')
+        } catch (err) {
+          collectFailed = true
+          setupError = String(err)
+          options.staged = lastStaged || new Set()
+        } finally {
+          suppressModsUntil = Date.now() + 400
+        }
+        if (patchStatus && previous !== setupError) void notifySetup()
+        if (collectFailed && !lastStaged) {
+          const existingReg = path.join(sharedDir(orcaDir), 'registry.js')
+          if (fs.existsSync(existingReg)) {
+            return lastRegistryPayload || { modules: scanModules(orcaDir) }
+          }
+          return rebuildRegistry(orcaDir, options)
+        }
       }
-      if (patchStatus && previous !== setupError) void notifySetup()
-      if (collectFailed && !lastStaged) return { modules: scanModules(orcaDir) }
-    }
-    return rebuildRegistry(orcaDir, options)
+      const nextSig = JSON.stringify({
+        safeMode: Boolean(options.safeMode),
+        disabledModules: Array.isArray(options.disabledModules) ? options.disabledModules : [],
+        staged: options.staged ? [...options.staged].sort() : null,
+        modules: scanModules(orcaDir),
+      })
+      const regPath = path.join(sharedDir(orcaDir), 'registry.js')
+      if (nextSig === lastRegistrySig && lastRegistryPayload && fs.existsSync(regPath)) {
+        return lastRegistryPayload
+      }
+      const payload = rebuildRegistry(orcaDir, options)
+      lastRegistrySig = nextSig
+      lastRegistryPayload = payload
+      return payload
+    })()
+    inflightRebuild = run
+    return run
   }
   track(orca.settings?.onDidChange?.(() => {
-    if (!stopped) void rebuild().catch(err => console.error('[ui-module-loader] settings', err))
+    if (!stopped && !restored) void rebuild().catch(err => console.error('[ui-module-loader] settings', err))
   }))
 
   track(orca.events?.on?.('workspace.changed', () => {}))
 
   if (orca.commands?.register) {
     track(orca.commands.register('rebuild-registry', async () => {
+      if (restored) return 'UI Module Loader: すでに復元済みです。再度有効にするには Orca を再起動してください。'
+      lastRegistrySig = ''
       const reg = await rebuild()
       return `UI Module Loader: ${reg.modules.length} 件のモジュールを再構築しました。`
     }))
     track(orca.commands.register('toggle-safe-mode', async () => {
+      if (restored) return 'UI Module Loader: すでに復元済みです。'
       const cur = (await orca.settings?.get?.('safeMode')) === true
       await orca.settings?.set?.('safeMode', !cur)
       await rebuild()
@@ -386,6 +432,9 @@ export default async function activate(orca) {
         startWatcher()
         return 'UI Module Loader: index.html のバックアップ (.uml-orig) が見つからないため復元を中止しました（ui-module-loader と index.html を保持しています）。'
       }
+      restored = true
+      lastRegistrySig = ''
+      await report()
       return 'UI Module Loader の変更を元に戻しました。Orca を再起動してください。'
     }))
   }

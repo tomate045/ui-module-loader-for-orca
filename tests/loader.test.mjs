@@ -21,20 +21,32 @@ test('rebuild from installed packages without workers, reject stale and malforme
   const root = path.join(dir, 'plugins')
   const plugins = {}
   const lock = () => fs.writeFileSync(path.join(root, 'plugins.lock.json'), JSON.stringify({ plugins }))
-  const ids = ['ui-runtime', 'gemini-web-mode', 'chat-prompt-suggest']
-  for (const id of ids) {
-    const pluginKey = 'tomate045.' + id
+  const specs = [
+    ['tomate045', 'ui-runtime'],
+    ['tomate045', 'gemini-web-mode'],
+    ['tomate045', 'chat-prompt-suggest'],
+    ['thirdparty', 'custom-widget'],
+  ]
+  for (const [publisher, id] of specs) {
+    const pluginKey = publisher + '.' + id
     const contentHash = 'a'.repeat(64)
     plugins[pluginKey] = { pluginKey, contentHash, version: '1.0.0' }
     const pkg = path.join(root, pluginKey, contentHash)
     fs.mkdirSync(path.join(pkg, 'assets'), { recursive: true })
-    fs.writeFileSync(path.join(pkg, 'orca-plugin.json'), JSON.stringify({ id, publisher: 'tomate045', version: '1.0.0' }))
+    fs.writeFileSync(path.join(pkg, 'orca-plugin.json'), JSON.stringify({ id, publisher, version: '1.0.0' }))
     fs.writeFileSync(path.join(pkg, 'assets/ui-module.json'), JSON.stringify({ id, scripts: ['app.js'], styles: [] }))
     fs.writeFileSync(path.join(pkg, 'assets/app.js'), id)
   }
+  // Non-UI plugin (no assets/ui-module.json) should be silently ignored without error
+  const themeHash = 'b'.repeat(64)
+  plugins['other.plain-theme'] = { pluginKey: 'other.plain-theme', contentHash: themeHash, version: '1.0.0' }
+  fs.mkdirSync(path.join(root, 'other.plain-theme', themeHash), { recursive: true })
+  fs.writeFileSync(path.join(root, 'other.plain-theme', themeHash, 'orca-plugin.json'), JSON.stringify({ id: 'plain-theme', publisher: 'other', version: '1.0.0' }))
   lock()
+  const first = collectInstalled(dir, root)
+  assert.deepEqual(first.errors, [])
+  assert.equal(rebuildRegistry(dir, first).modules.length, 4)
   const pull = () => rebuildRegistry(dir, collectInstalled(dir, root)).modules
-  assert.equal(pull().length, 3)
   const file = path.join(sharedDir(dir), 'modules/tomate045.ui-runtime/app.js')
   fs.writeFileSync(file, 'broken')
   pull()
@@ -43,7 +55,7 @@ test('rebuild from installed packages without workers, reject stale and malforme
   delete plugins['tomate045.gemini-web-mode']
   plugins['tomate045.chat-prompt-suggest'].contentHash = '../invalid'
   lock()
-  assert.deepEqual(pull().map(m => m.id), ['ui-runtime'])
+  assert.deepEqual(pull().map(m => m.id).sort(), ['custom-widget', 'ui-runtime'])
   assert.equal(fs.statSync(file).mtimeMs, 1000)
 })
 
@@ -770,4 +782,50 @@ test('publishAssets rejects invalid asset names and removes stale assets on upda
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('audit regressions: backup-missing detection, duplicate-id skip, and empty semver range rejection', async () => {
+  const { ensurePatched } = await import('../main.mjs')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uml-audit-'))
+  try {
+    const html = path.join(tmp, 'index.html')
+    fs.writeFileSync(html, '<html><head></head><body><script data-uml="1" src="../../../../ui-module-loader/loader.js"></script></body></html>')
+    assert.equal(ensurePatched(html), 'backup-missing')
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+
+  const mounted = []
+  const { loader } = createLoaderSandbox({
+    pluginsList: async () => [
+      { pluginKey: 'p1', enabled: true, status: 'running' },
+      { pluginKey: 'p2', enabled: true, status: 'running' },
+      { pluginKey: 'p3', enabled: true, status: 'running' },
+    ],
+    onScript(src, sb) {
+      if (src.includes('registry.js')) {
+        sb.window.__uiModuleLoaderReceiveRegistry({
+          loaderApi: 1,
+          safeMode: false,
+          disabledModules: [],
+          modules: [
+            { id: 'dup', pluginKey: 'p1', dir: 'p1', version: '1.0.0', loaderApi: 1, layer: 'feature', priority: 10, requires: {}, scripts: ['a.js'], styles: [], rev: 'r1' },
+            { id: 'dup', pluginKey: 'p2', dir: 'p2', version: '1.0.0', loaderApi: 1, layer: 'feature', priority: 20, requires: {}, scripts: ['b.js'], styles: [], rev: 'r1' },
+            { id: 'bad-req', pluginKey: 'p3', dir: 'p3', version: '1.0.0', loaderApi: 1, layer: 'feature', priority: 30, requires: { dup: ' || ' }, scripts: ['c.js'], styles: [], rev: 'r1' },
+          ],
+        })
+        return true
+      }
+      if (src.includes('a.js')) sb.window.UIModuleLoader.register({ id: 'dup', mount() { mounted.push('dup') } })
+      if (src.includes('c.js')) sb.window.UIModuleLoader.register({ id: 'bad-req', mount() { mounted.push('bad-req') } })
+      return true
+    },
+  })
+  await new Promise((r) => setTimeout(r, 20))
+  await loader.sync()
+  const info = loader.inspect()
+  assert.deepEqual(mounted, ['dup'])
+  assert.equal(info.skipped.find((s) => s.id === 'dup')?.reason, 'duplicate-id')
+  assert.equal(info.skipped.find((s) => s.id === 'bad-req')?.reason, 'version-mismatch')
+})
+
 

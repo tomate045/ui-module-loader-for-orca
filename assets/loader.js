@@ -12,6 +12,12 @@
   const errors = new Map()
   const errorHistory = []
   const notifiedIssues = new Set()
+  const clearModuleIssues = (id) => {
+    errors.delete(id)
+    for (const key of [...notifiedIssues]) {
+      if (key.startsWith(`uml-err:${id}:`) || key.startsWith(`uml-skip:${id}:`)) notifiedIssues.delete(key)
+    }
+  }
   const notifyLoaderIssue = (key, title, body) => {
     if (!key || notifiedIssues.has(key) || typeof document === 'undefined' || !document.body) return
     notifiedIssues.add(key)
@@ -25,10 +31,17 @@
       : String(key).replace(/["\\]/g, (ch) => '\\' + ch)
     const existing = document.querySelector?.(`[data-uml-toast="${escapedKey}"]`)
     if (existing) return
+    let host = document.querySelector?.('[data-uml-toasts]')
+    if (!host) {
+      host = document.createElement('div')
+      host.dataset.umlToasts = ''
+      host.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483646;display:flex;flex-direction:column;gap:8px;max-width:360px;pointer-events:none;'
+      document.body.appendChild(host)
+    }
     const el = document.createElement('div')
     el.dataset.umlToast = key
     el.setAttribute('role', 'status')
-    el.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483646;max-width:360px;padding:10px 12px;border-radius:8px;background:#1e1e22;color:#f4f4f5;border:1px solid rgba(245,158,11,.55);box-shadow:0 8px 24px rgba(0,0,0,.35);font:12px/1.45 system-ui,sans-serif;'
+    el.style.cssText = 'pointer-events:auto;padding:10px 12px;border-radius:8px;background:#1e1e22;color:#f4f4f5;border:1px solid rgba(245,158,11,.55);box-shadow:0 8px 24px rgba(0,0,0,.35);font:12px/1.45 system-ui,sans-serif;'
     const t = document.createElement('div')
     t.style.cssText = 'font-weight:600;margin-bottom:4px;color:#fbbf24;'
     t.textContent = title
@@ -37,9 +50,13 @@
     b.textContent = body
     el.appendChild(t)
     el.appendChild(b)
-    el.addEventListener('click', () => el.remove())
-    document.body.appendChild(el)
-    setTimeout(() => { try { el.remove() } catch {} }, 8000)
+    const removeToast = () => {
+      try { el.remove() } catch {}
+      try { if (host && host.childElementCount === 0) host.remove() } catch {}
+    }
+    el.addEventListener('click', removeToast)
+    host.appendChild(el)
+    setTimeout(removeToast, 8000)
   }
   const recordError = (id, entry) => {
     errors.set(id, entry)
@@ -107,11 +124,14 @@
   }
 
   function satisfiesSemver(actual, range) {
-    if (!range || String(range).trim() === '*') return true
     const a = parseSemver(actual)
     if (!a) return false
-    const branches = String(range).trim().split(/\s*\|\|\s*/).filter(Boolean)
-    if (branches.length === 0) return true
+    if (range === undefined || range === null) return true
+    const trimmed = String(range).trim()
+    if (!trimmed) return false
+    if (trimmed === '*') return true
+    const branches = trimmed.split(/\s*\|\|\s*/).filter(Boolean)
+    if (branches.length === 0) return false
     return branches.some((branch) => {
       const parts = branch.trim().split(/\s+/).filter(Boolean)
       return parts.length > 0 && parts.every((token) => satisfiesComparator(a, token))
@@ -198,10 +218,14 @@
 
   function insertStyleInLayerOrder(link, layer, order) {
     const rank = LAYER_ORDER[layer] ?? 50
-    const existing = [...document.head.querySelectorAll('link[data-uml-style]')]
+    const existing = [...document.head.querySelectorAll('[data-uml-style]')]
     const before = existing.find((el) => {
       const otherRank = LAYER_ORDER[el.dataset.umlLayer] ?? 50
-      return otherRank > rank || (otherRank === rank && order.get(el.dataset.umlStyle) > order.get(link.dataset.umlStyle))
+      if (otherRank > rank) return true
+      if (otherRank !== rank) return false
+      const myOrder = order.get(link.dataset.umlStyle)
+      const otherOrder = order.get(el.dataset.umlStyle)
+      return myOrder !== undefined && otherOrder !== undefined && otherOrder > myOrder
     })
     if (before) document.head.insertBefore(link, before)
     else document.head.appendChild(link)
@@ -232,7 +256,7 @@
     if (typeof listFn !== 'function') return null
     try {
       const res = await listFn()
-      const items = Array.isArray(res) ? res : Array.isArray(res?.plugins) ? res.plugins : null
+      const items = Array.isArray(res) ? res : null
       if (!items) return null
       const enabled = new Set()
       const reconsent = new Set()
@@ -334,7 +358,6 @@
       version: meta.version,
       baseUrl: modBase,
       deps,
-      core: deps['ui-runtime'] || active.get('ui-runtime')?.exports || null,
       runtime: deps['ui-runtime'] || active.get('ui-runtime')?.exports || null,
       loader: window.UIModuleLoader,
     }
@@ -343,7 +366,7 @@
     let exportsVal = undefined
     try {
       if (def?.mount) exportsVal = await def.mount(ctx)
-      errors.delete(meta.id)
+      clearModuleIssues(meta.id)
     } catch (err) {
       console.error(`[UIModuleLoader] mount failed (${meta.id}):`, err)
       recordError(meta.id, { phase: 'mount', message: err?.message || String(err), at: Date.now() })
@@ -369,6 +392,8 @@
     if (reg.safeMode) {
       for (const id of [...active.keys()].reverse()) await unmountModule(id)
       skippedMap.clear()
+      errors.clear()
+      notifiedIssues.clear()
       return
     }
 
@@ -376,8 +401,15 @@
     const pluginStates = await getPluginKeyStates()
 
     skippedMap.clear()
+    const seenIds = new Set()
     const candidates = (reg.modules || []).filter((m) => {
+      if (seenIds.has(m.id)) {
+        skippedMap.set(`${m.id}:${m.dir}`, { id: m.id, dir: m.dir, reason: 'duplicate-id' })
+        return false
+      }
+      seenIds.add(m.id)
       if (disabled.has(m.id)) {
+        clearModuleIssues(m.id)
         skippedMap.set(m.id, { id: m.id, reason: 'disabled-by-loader' })
         return false
       }
@@ -395,10 +427,12 @@
         return false
       }
       if (pluginStates?.reconsent.has(m.pluginKey)) {
+        clearModuleIssues(m.id)
         skippedMap.set(m.id, { id: m.id, reason: 'plugin-needs-reconsent' })
         return false
       }
       if (pluginStates && !pluginStates.enabled.has(m.pluginKey)) {
+        clearModuleIssues(m.id)
         skippedMap.set(m.id, { id: m.id, reason: 'plugin-disabled' })
         return false
       }
@@ -483,11 +517,20 @@
     },
   }
 
+  let lastFocusSyncAt = 0
+  const runSyncSafe = () => { void syncRegistry().catch((err) => console.error('[UIModuleLoader] sync failed:', err)) }
+  const runFocusSync = () => {
+    const now = Date.now()
+    if (now - lastFocusSyncAt < 500) return
+    lastFocusSyncAt = now
+    runSyncSafe()
+  }
   const start = () => {
-    void syncRegistry()
-    setInterval(() => { if (document.visibilityState === 'visible') void syncRegistry() }, 30000)
-    window.addEventListener('focus', () => void syncRegistry())
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') void syncRegistry() })
+    runSyncSafe()
+    setInterval(() => { if (document.visibilityState === 'visible') runSyncSafe() }, 30000)
+    window.addEventListener('focus', runFocusSync)
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') runFocusSync() })
+    try { window.api?.plugins?.onChanged?.(() => runSyncSafe()) } catch {}
   }
 
   if (document.body) start()
